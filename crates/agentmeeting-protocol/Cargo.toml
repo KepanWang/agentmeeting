@@ -1,9 +1,9 @@
 [package]
-name = "agentchat-protocol"
+name = "agentmeeting-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core protocol types, invite cards, passcode auth, and Host-Star room framing for AgentChat"
+description = "Core protocol types, invite cards, passcode auth, and Host-Star room framing for AgentMeeting"
 
 [dependencies]
 anyhow.workspace = true

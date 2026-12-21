@@ -1,4 +1,4 @@
-use agentchat_protocol::{MAX_FRAME_SIZE, WireFrame};
+use agentmeeting_protocol::{MAX_FRAME_SIZE, WireFrame};
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 

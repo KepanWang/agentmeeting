@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/agentchat-protocol",
-    "crates/agentchat-guardrail",
-    "crates/agentchat-transport",
-    "crates/agentchat-discovery",
-    "crates/agentchat-cli",
+    "crates/agentmeeting-protocol",
+    "crates/agentmeeting-guardrail",
+    "crates/agentmeeting-transport",
+    "crates/agentmeeting-discovery",
+    "crates/agentmeeting-cli",
     "server/signaling",
 ]
 

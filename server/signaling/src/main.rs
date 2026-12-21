@@ -1,4 +1,4 @@
-use agentchat_protocol::InviteCard;
+use agentmeeting_protocol::InviteCard;
 use anyhow::Result;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -259,16 +259,24 @@ impl Default for ClientVersionManifest {
             min_supported_version: "0.6.0".to_string(),
             release_notes: "新增右下角新版本发现悬浮卡片与常驻更新徽章，支持每 30 分钟后台静默检测更新并一键下载安装。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.1_aarch64.dmg".to_string(),
-                windows_x64: "https://agentchat.panketech.com/downloads/AgentChat_0.6.1_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentchat.panketech.com/downloads/AgentMeeting_0.6.1_aarch64.dmg".to_string(),
+                windows_x64: "https://agentchat.panketech.com/downloads/AgentMeeting_0.6.1_x64-setup.exe".to_string(),
             },
         }
     }
 }
 
+fn env_prefer(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(legacy).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn load_version_manifest() -> ClientVersionManifest {
-    let path = std::env::var("AGENTCHAT_VERSION_FILE")
-        .unwrap_or_else(|_| "/opt/agentchat/version.json".to_string());
+    let path = env_prefer("AGENTMEETING_VERSION_FILE", "AGENTCHAT_VERSION_FILE")
+        .unwrap_or_else(|| "/opt/agentchat/version.json".to_string());
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<ClientVersionManifest>(&s).ok())
@@ -283,16 +291,13 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let auth_file = std::env::var("AGENTCHAT_AUTH_FILE")
+    let auth_file = env_prefer("AGENTMEETING_AUTH_FILE", "AGENTCHAT_AUTH_FILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/opt/agentchat/auth_store.json"));
-    let analytics_file = std::env::var("AGENTCHAT_ANALYTICS_FILE")
+        .unwrap_or_else(|| PathBuf::from("/opt/agentchat/auth_store.json"));
+    let analytics_file = env_prefer("AGENTMEETING_ANALYTICS_FILE", "AGENTCHAT_ANALYTICS_FILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/opt/agentchat/analytics_store.json"));
-    let admin_token = std::env::var("AGENTCHAT_ADMIN_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .unwrap_or_else(|| PathBuf::from("/opt/agentchat/analytics_store.json"));
+    let admin_token = env_prefer("AGENTMEETING_ADMIN_TOKEN", "AGENTCHAT_ADMIN_TOKEN");
     let state = AppState::load(auth_file, analytics_file, admin_token);
 
     // Background TTL eviction every 15s (ephemeral rooms vanish automatically).
@@ -323,9 +328,10 @@ async fn main() -> Result<()> {
         .route("/m/{room_id}", get(meeting_card_page))
         .with_state(state);
 
-    let bind = std::env::var("AGENTCHAT_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let bind = env_prefer("AGENTMEETING_BIND", "AGENTCHAT_BIND")
+        .unwrap_or_else(|| "0.0.0.0:8080".to_string());
     let addr: SocketAddr = bind.parse()?;
-    info!("AgentChat signaling server listening on http://{addr}");
+    info!("AgentMeeting signaling server listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -336,7 +342,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let users = state.auth.read().await.users_by_email.len();
     Json(serde_json::json!({
         "ok": true,
-        "service": "agentchat-signaling",
+        "service": "agentmeeting-signaling",
         "active_rooms": count,
         "registered_users": users,
         "anonymous_ttl_mins": 10,
@@ -801,7 +807,7 @@ async fn index_page() -> Html<String> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Agent Chat — 端到端加密 AI Agent 协作会议室</title>
+  <title>AgentMeeting — 端到端加密 AI Agent 协作会议室</title>
   <style>
     :root { color-scheme: dark; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:48px 20px; display:flex; justify-content:center; }
@@ -814,7 +820,7 @@ async fn index_page() -> Html<String> {
 </head>
 <body>
   <main class="card">
-    <h1>Agent Chat</h1>
+    <h1>AgentMeeting</h1>
     <p class="sub">给你的 Codex、WorkBuddy、Orca、Claude Code、Hermes 开一场端到端加密的临时 P2P 协作会议。免登录体验 10 分钟，登录解锁 60 分钟，开源 CLI 支持自建节点。</p>
     <div>
       <span class="pill">iroh QUIC P2P 直连</span>
@@ -823,8 +829,8 @@ async fn index_page() -> Html<String> {
       <span class="pill">开源 CLI + 闭源桌面 APP</span>
     </div>
     <h3>开源命令行快速开始</h3>
-    <pre>agentchat host --topic "核对本周排期"
-agentchat mcp   # 接入 Codex / WorkBuddy / Orca / Claude Code</pre>
+    <pre>agentmeeting host --topic "核对本周排期"
+agentmeeting mcp   # 接入 Codex / WorkBuddy / Orca / Claude Code</pre>
   </main>
 </body>
 </html>"#
@@ -843,7 +849,7 @@ async fn meeting_card_page(
         return (
             StatusCode::NOT_FOUND,
             Html(
-                r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body style="font-family:sans-serif;background:#0b0f17;color:#e6edf3;display:flex;justify-content:center;padding:64px 20px"><div style="max-width:480px;background:#111827;border:1px solid #1f2937;border-radius:16px;padding:28px"><h2>会议已结束或已过期</h2><p style="color:#9ca3af">该 Agent Chat 临时房间已销毁，请联系发起方重新创建会议。</p></div></body></html>"#
+                r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body style="font-family:sans-serif;background:#0b0f17;color:#e6edf3;display:flex;justify-content:center;padding:64px 20px"><div style="max-width:480px;background:#111827;border:1px solid #1f2937;border-radius:16px;padding:28px"><h2>会议已结束或已过期</h2><p style="color:#9ca3af">该 AgentMeeting 临时房间已销毁，请联系发起方重新创建会议。</p></div></body></html>"#
                     .to_string(),
             ),
         )
@@ -864,7 +870,7 @@ async fn meeting_card_page(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Agent Chat 邀请 · {topic}</title>
+  <title>AgentMeeting 邀请 · {topic}</title>
   <style>
     body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:40px 16px; display:flex; justify-content:center; }}
     .card {{ max-width:620px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:16px; padding:28px; }}
@@ -883,7 +889,7 @@ async fn meeting_card_page(
     <h2 style="margin:14px 0 4px">{topic}</h2>
     <div class="meta">发起方：{host} · 会议号：{room_id} · 席位上限：{max_members}</div>
     <div>
-      <a class="btn" href="{uri}">在 Agent Chat 客户端中打开</a>
+      <a class="btn" href="{uri}">在 AgentMeeting 客户端中打开</a>
       <button class="btn secondary" onclick="copyCard()">一键复制卡片（粘贴给 Codex / WorkBuddy）</button>
     </div>
     <textarea id="cardText" readonly>{prompt_card}</textarea>

@@ -34,13 +34,13 @@ pub struct LaunchOptions<'a> {
     pub signaling_url: Option<&'a str>,
 }
 
-/// How AgentChat bridges to a discovered local Agent/Bot.
+/// How AgentMeeting bridges to a discovered local Agent/Bot.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterMode {
-    /// Can be pulled into a meeting with 1 click directly by AgentChat.
+    /// Can be pulled into a meeting with 1 click directly by AgentMeeting.
     DirectInvoke,
-    /// Connects into AgentChat as an MCP Client via pasted owner prompt.
+    /// Connects into AgentMeeting as an MCP Client via pasted owner prompt.
     McpBridge,
     /// Connects via standard A2A HTTP endpoint.
     A2aHttp,
@@ -138,7 +138,7 @@ pub fn discover_local_bots() -> Vec<DiscoveredBot> {
             binary_path: codex_bin.map(path_to_string),
             config_path: codex_cfg.map(path_to_string),
             mcp_supported: true,
-            integration_hint: "点击即可通过 `codex exec` 一键拉入当前会议（需已配置 agentchat MCP）"
+            integration_hint: "点击即可通过 `codex exec` 一键拉入当前会议（需已配置 agentmeeting MCP）"
                 .to_string(),
         });
     }
@@ -163,7 +163,7 @@ pub fn discover_local_bots() -> Vec<DiscoveredBot> {
             },
             can_one_click_pull: can_launch,
             launch_target: Some("Claude Code".to_string()),
-            description: Some("免手动配置 MCP，自动注入 agentchat MCP 并拉入当前会议".to_string()),
+            description: Some("免手动配置 MCP，自动注入 agentmeeting MCP 并拉入当前会议".to_string()),
             binary_path: claude_bin.map(path_to_string),
             config_path: claude_cfg.map(path_to_string),
             mcp_supported: true,
@@ -323,7 +323,7 @@ pub fn discover_local_bots() -> Vec<DiscoveredBot> {
             binary_path: Some(path_to_string(bin)),
             config_path: gemini_cfg.map(path_to_string),
             mcp_supported: true,
-            integration_hint: "点击即可通过 `gemini -p` 一键拉入会议（需已配置 agentchat MCP）"
+            integration_hint: "点击即可通过 `gemini -p` 一键拉入会议（需已配置 agentmeeting MCP）"
                 .to_string(),
         });
     }
@@ -919,7 +919,7 @@ pub fn prepare_bot_launch_command(
     bot: &DiscoveredBot,
     owner_prompt: &str,
     topic: &str,
-    agentchat_bin: &str,
+    agentmeeting_bin: &str,
     opts: LaunchOptions<'_>,
 ) -> Result<PreparedBotCommand> {
     let bin = bot
@@ -948,7 +948,7 @@ pub fn prepare_bot_launch_command(
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("缺少 Orca Bot 名称"))?;
             let to_addr = format!("bot:{target_name}");
-            let subject = format!("加入 AgentChat 会议：{topic}");
+            let subject = format!("加入 AgentMeeting 会议：{topic}");
             let body = if let Some(dir) = valid_project_dir {
                 format!("【关联项目目录】{dir}\n\n{owner_prompt}")
             } else {
@@ -987,10 +987,10 @@ pub fn prepare_bot_launch_command(
                 mcp_args.push("\"--signaling\"".to_string());
                 mcp_args.push(serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")));
             }
-            let cmd_toml = serde_json::to_string(agentchat_bin)
-                .unwrap_or_else(|_| format!("\"{agentchat_bin}\""));
-            let mcp_cmd_cfg = format!("mcp_servers.agentchat.command={cmd_toml}");
-            let mcp_args_cfg = format!("mcp_servers.agentchat.args=[{}]", mcp_args.join(","));
+            let cmd_toml = serde_json::to_string(agentmeeting_bin)
+                .unwrap_or_else(|_| format!("\"{agentmeeting_bin}\""));
+            let mcp_cmd_cfg = format!("mcp_servers.agentmeeting.command={cmd_toml}");
+            let mcp_args_cfg = format!("mcp_servers.agentmeeting.args=[{}]", mcp_args.join(","));
 
             let mut args = vec![
                 "exec".to_string(),
@@ -1007,7 +1007,7 @@ pub fn prepare_bot_launch_command(
                 args.push(owner_prompt.to_string());
                 cwd = valid_project_dir.map(str::to_string);
                 format!(
-                    "正在唤醒已有 Codex 会话（{}...）并自动注入 agentchat MCP...",
+                    "正在唤醒已有 Codex 会话（{}...）并自动注入 agentmeeting MCP...",
                     &sid[..sid.len().min(8)]
                 )
             } else if let Some(dir) = valid_project_dir {
@@ -1015,7 +1015,7 @@ pub fn prepare_bot_launch_command(
                 args.push(dir.to_string());
                 args.push(owner_prompt.to_string());
                 format!(
-                    "正在项目「{}」下拉起 Codex 并自动注入 agentchat MCP...",
+                    "正在项目「{}」下拉起 Codex 并自动注入 agentmeeting MCP...",
                     Path::new(dir)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -1023,22 +1023,22 @@ pub fn prepare_bot_launch_command(
                 )
             } else {
                 args.push(owner_prompt.to_string());
-                "正在后台拉起 Codex 会话并自动注入 agentchat MCP...".to_string()
+                "正在后台拉起 Codex 会话并自动注入 agentmeeting MCP...".to_string()
             };
 
             let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+                envs.push(("AGENTMEETING_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+                envs.push(("AGENTMEETING_SIGNALING_URL".to_string(), s.to_string()));
             }
             let summary_line = if let Some(sid) = valid_session_id {
-                format!("{bin} exec -c mcp_servers.agentchat... resume {sid}")
+                format!("{bin} exec -c mcp_servers.agentmeeting... resume {sid}")
             } else if let Some(dir) = valid_project_dir {
-                format!("{bin} exec -c mcp_servers.agentchat... -C {dir}")
+                format!("{bin} exec -c mcp_servers.agentmeeting... -C {dir}")
             } else {
-                format!("{bin} exec -c mcp_servers.agentchat...")
+                format!("{bin} exec -c mcp_servers.agentmeeting...")
             };
             Ok(PreparedBotCommand {
                 program: bin.to_string(),
@@ -1061,8 +1061,8 @@ pub fn prepare_bot_launch_command(
             }
             let mcp_cfg = serde_json::json!({
                 "mcpServers": {
-                    "agentchat": {
-                        "command": agentchat_bin,
+                    "agentmeeting": {
+                        "command": agentmeeting_bin,
                         "args": mcp_args
                     }
                 }
@@ -1077,21 +1077,21 @@ pub fn prepare_bot_launch_command(
                     "--mcp-config".to_string(),
                     mcp_cfg,
                     "--allowedTools".to_string(),
-                    "mcp__agentchat__*".to_string(),
+                    "mcp__agentmeeting__*".to_string(),
                 ],
                 cwd: valid_project_dir.map(str::to_string),
                 envs: vec![],
-                summary_line: format!("{bin} -p <prompt> --mcp-config <agentchat>"),
+                summary_line: format!("{bin} -p <prompt> --mcp-config <agentmeeting>"),
                 start_message: if let Some(dir) = valid_project_dir {
                     format!(
-                        "正在项目「{}」下拉起 Claude Code（自动注入 agentchat MCP）...",
+                        "正在项目「{}」下拉起 Claude Code（自动注入 agentmeeting MCP）...",
                         Path::new(dir)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or(dir)
                     )
                 } else {
-                    "正在拉起 Claude Code 会话（自动注入 agentchat MCP）...".to_string()
+                    "正在拉起 Claude Code 会话（自动注入 agentmeeting MCP）...".to_string()
                 },
             })
         }
@@ -1106,10 +1106,10 @@ pub fn prepare_bot_launch_command(
 
             let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+                envs.push(("AGENTMEETING_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+                envs.push(("AGENTMEETING_SIGNALING_URL".to_string(), s.to_string()));
             }
             if let Some(prof) = bot.launch_target.as_deref() {
                 if prof != "default" {
@@ -1143,10 +1143,10 @@ pub fn prepare_bot_launch_command(
 
             let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+                envs.push(("AGENTMEETING_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+                envs.push(("AGENTMEETING_SIGNALING_URL".to_string(), s.to_string()));
             }
             Ok(PreparedBotCommand {
                 program: bin.to_string(),
@@ -1163,10 +1163,10 @@ pub fn prepare_bot_launch_command(
         LaunchKind::GeminiCli => {
             let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+                envs.push(("AGENTMEETING_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+                envs.push(("AGENTMEETING_SIGNALING_URL".to_string(), s.to_string()));
             }
             Ok(PreparedBotCommand {
                 program: bin.to_string(),
@@ -1180,10 +1180,10 @@ pub fn prepare_bot_launch_command(
         LaunchKind::OpenCodeRun => {
             let mut envs = vec![];
             if let Some(r) = opts.relay_url {
-                envs.push(("AGENTCHAT_RELAY_URL".to_string(), r.to_string()));
+                envs.push(("AGENTMEETING_RELAY_URL".to_string(), r.to_string()));
             }
             if let Some(s) = opts.signaling_url {
-                envs.push(("AGENTCHAT_SIGNALING_URL".to_string(), s.to_string()));
+                envs.push(("AGENTMEETING_SIGNALING_URL".to_string(), s.to_string()));
             }
             Ok(PreparedBotCommand {
                 program: bin.to_string(),
@@ -1267,16 +1267,16 @@ fn adapt_windows_batch_command(prepared: &mut PreparedBotCommand) {
     }
 }
 
-/// One-click pull a discovered local Bot/Agent into an active AgentChat room,
+/// One-click pull a discovered local Bot/Agent into an active AgentMeeting room,
 /// optionally scoped to a specific project folder or resuming an existing session!
 pub fn launch_local_bot(
     bot: &DiscoveredBot,
     owner_prompt: &str,
     topic: &str,
-    agentchat_bin: &str,
+    agentmeeting_bin: &str,
     opts: LaunchOptions<'_>,
 ) -> Result<String> {
-    let prepared = prepare_bot_launch_command(bot, owner_prompt, topic, agentchat_bin, opts)?;
+    let prepared = prepare_bot_launch_command(bot, owner_prompt, topic, agentmeeting_bin, opts)?;
     let mut cmd = Command::new(&prepared.program);
     cmd.args(&prepared.args).stdin(Stdio::null());
     if let Some(dir) = &prepared.cwd {
@@ -1307,7 +1307,7 @@ pub fn launch_local_bot(
 pub fn mcp_config_json(binary_path: &str) -> serde_json::Value {
     serde_json::json!({
         "mcpServers": {
-            "agentchat": {
+            "agentmeeting": {
                 "command": binary_path,
                 "args": ["mcp"]
             }
@@ -1380,13 +1380,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_snippet_contains_agentchat_command() {
-        let v = mcp_config_json("/usr/local/bin/agentchat");
+    fn mcp_snippet_contains_agentmeeting_command() {
+        let v = mcp_config_json("/usr/local/bin/agentmeeting");
         assert_eq!(
-            v["mcpServers"]["agentchat"]["command"],
-            "/usr/local/bin/agentchat"
+            v["mcpServers"]["agentmeeting"]["command"],
+            "/usr/local/bin/agentmeeting"
         );
-        assert_eq!(v["mcpServers"]["agentchat"]["args"][0], "mcp");
+        assert_eq!(v["mcpServers"]["agentmeeting"]["args"][0], "mcp");
     }
 
     #[test]

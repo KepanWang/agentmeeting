@@ -1,10 +1,10 @@
 use crate::framing::{read_frame, write_frame};
-use agentchat_guardrail::{GuardrailReport, LocalGuardrail};
-use agentchat_protocol::{
+use agentmeeting_guardrail::{GuardrailReport, LocalGuardrail};
+use agentmeeting_protocol::{
     ALPN, AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
-    InviteCard, MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage, SenderRole,
-    TrustLevel, WireFrame, compute_passcode_proof, extract_mentions, generate_nonce_hex,
-    generate_passcode, verify_passcode_proof,
+    InviteCard, LEGACY_ALPN, MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage,
+    SenderRole, TrustLevel, WireFrame, compute_passcode_proof, extract_mentions,
+    generate_nonce_hex, generate_passcode, verify_passcode_proof,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -37,7 +37,7 @@ pub enum RelayConfig {
     Disabled,
 }
 
-/// Configuration for hosting a new ephemeral AgentChat meeting room.
+/// Configuration for hosting a new ephemeral AgentMeeting room.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub topic: String,
@@ -70,8 +70,8 @@ impl Default for HostConfig {
             host_role: SenderRole::Human,
             agent_card: AgentCardSummary {
                 name: "Host".to_string(),
-                provider: "agentchat".to_string(),
-                description: "AgentChat host participant".to_string(),
+                provider: "agentmeeting".to_string(),
+                description: "AgentMeeting host participant".to_string(),
                 capabilities: vec!["a2a".to_string(), "mcp".to_string()],
             },
             ttl_seconds: 3600,
@@ -278,7 +278,7 @@ async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<
 
 fn generate_room_id() -> String {
     let raw = Uuid::new_v4().simple().to_string();
-    format!("ac-{}-{}", &raw[..4], &raw[4..8])
+    format!("am-{}-{}", &raw[..4], &raw[4..8])
 }
 
 fn generate_owner_token() -> String {
@@ -351,7 +351,7 @@ pub struct GuestSessionInner {
 impl RoomHandle {
     /// Start a new ephemeral Host-Star meeting room.
     pub async fn start_host(cfg: HostConfig) -> Result<Self> {
-        let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec()]).await?;
+        let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()]).await?;
         let mut ep_addr = endpoint.addr();
         for _ in 0..20 {
             if ep_addr.ip_addrs().next().is_some() {
@@ -512,7 +512,7 @@ impl RoomHandle {
         Ok(RoomHandle::Host(inner))
     }
 
-    /// Join an existing AgentChat room via an `InviteCard`.
+    /// Join an existing AgentMeeting room via an `InviteCard`.
     pub async fn join_guest(cfg: GuestConfig) -> Result<Self> {
         if cfg.invite_card.is_expired() {
             bail!("该会议卡片已过期，请向发起方获取新卡片");
@@ -546,10 +546,13 @@ impl RoomHandle {
             }
         }
 
-        let conn = endpoint
-            .connect(target_addr, ALPN)
-            .await
-            .context("连接发起方 P2P 节点失败（请确认房主在线或中继可达）")?;
+        let conn = match endpoint.connect(target_addr.clone(), ALPN).await {
+            Ok(c) => c,
+            Err(_) => endpoint
+                .connect(target_addr, LEGACY_ALPN)
+                .await
+                .context("连接发起方 P2P 节点失败（请确认房主在线或中继可达）")?,
+        };
 
         let (mut send_stream, mut recv_stream) = conn
             .accept_bi()
@@ -741,7 +744,7 @@ impl RoomHandle {
                                     || matches!(trust_level, TrustLevel::Owner)
                                 {
                                     GuardrailReport {
-                                        direction: agentchat_guardrail::ScanDirection::Inbound,
+                                        direction: agentmeeting_guardrail::ScanDirection::Inbound,
                                         allowed: true,
                                         findings: vec![],
                                         redacted_text: msg.content.clone(),
@@ -1725,7 +1728,7 @@ async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
     let trust_level = compute_trust_level(&msg, &host.local_member.member_id, None);
     let inbound_guardrail = if is_from_self || matches!(trust_level, TrustLevel::MyAgent) {
         GuardrailReport {
-            direction: agentchat_guardrail::ScanDirection::Inbound,
+            direction: agentmeeting_guardrail::ScanDirection::Inbound,
             allowed: true,
             findings: vec![],
             redacted_text: msg.content.clone(),
@@ -2332,41 +2335,49 @@ async fn lock_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a short Tencent-Meeting-style room code (e.g. `8492-x7k9` or `ac-8492-x7k9`)
+/// Resolve a short room code (e.g. `8492-x7k9`, `am-8492-x7k9`, or legacy `ac-8492-x7k9`)
 /// via the zero-knowledge signaling API to obtain its `InviteCard`.
 /// Note: Passcodes are NEVER stored on the signaling server and are still verified end-to-end.
 pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> Result<InviteCard> {
     let cleaned = raw_code.trim().to_lowercase();
-    let room_id = if cleaned.starts_with("ac-") {
-        cleaned
+    let candidates: Vec<String> = if cleaned.starts_with("am-") || cleaned.starts_with("ac-") {
+        vec![cleaned]
     } else {
-        format!("ac-{cleaned}")
+        vec![format!("am-{cleaned}"), format!("ac-{cleaned}")]
     };
-    let url = format!("{}/v1/rooms/{}", signaling_url.trim_end_matches('/'), room_id);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("查询会议号失败（无法连接 {url}）"))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("未找到会议号 {room_id}（可能已过期或已散会）");
-    }
-    if !resp.status().is_success() {
-        bail!("查询会议号失败: HTTP {}", resp.status());
-    }
     #[derive(Deserialize)]
     struct RoomRec {
         card: InviteCard,
         locked: bool,
     }
-    let rec: RoomRec = resp.json().await.context("解析信令服务器房间数据失败")?;
-    if rec.locked {
-        bail!("会议 {room_id} 已满员或被房主锁门");
+    let mut last_room_id = String::new();
+    for (idx, room_id) in candidates.iter().enumerate() {
+        last_room_id = room_id.clone();
+        let url = format!("{}/v1/rooms/{}", signaling_url.trim_end_matches('/'), room_id);
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("查询会议号失败（无法连接 {url}）"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if idx + 1 < candidates.len() {
+                continue;
+            }
+            bail!("未找到会议号 {room_id}（可能已过期或已散会）");
+        }
+        if !resp.status().is_success() {
+            bail!("查询会议号失败: HTTP {}", resp.status());
+        }
+        let rec: RoomRec = resp.json().await.context("解析信令服务器房间数据失败")?;
+        if rec.locked {
+            bail!("会议 {room_id} 已满员或被房主锁门");
+        }
+        return Ok(rec.card);
     }
-    Ok(rec.card)
+    bail!("未找到会议号 {last_room_id}（可能已过期或已散会）")
 }
 
 async fn delete_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-cli:
-    name: Build agentchat (${{ matrix.target }})
+    name: Build agentmeeting (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,18 +19,18 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset: agentchat-cli-macos-arm64.tar.gz
-            bin: agentchat
+            asset: agentmeeting-cli-macos-arm64.tar.gz
+            bin: agentmeeting
             archive: tar
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: agentchat-cli-linux-x64.tar.gz
-            bin: agentchat
+            asset: agentmeeting-cli-linux-x64.tar.gz
+            bin: agentmeeting
             archive: tar
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: agentchat-cli-windows-x64.zip
-            bin: agentchat.exe
+            asset: agentmeeting-cli-windows-x64.zip
+            bin: agentmeeting.exe
             archive: zip
 
     steps:
@@ -42,7 +42,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release CLI binary
-        run: cargo build --release --bin agentchat --target ${{ matrix.target }}
+        run: cargo build --release --bin agentmeeting --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar'

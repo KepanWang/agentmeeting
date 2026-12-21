@@ -31,7 +31,7 @@ async fn rpc(
 
 #[tokio::test]
 async fn mcp_stdio_end_to_end_meeting_flow() {
-    let bin = env!("CARGO_BIN_EXE_agentchat");
+    let bin = env!("CARGO_BIN_EXE_agentmeeting");
 
     let mut host_proc = Command::new(bin)
         .args(["mcp", "--no-relay"])
@@ -46,16 +46,16 @@ async fn mcp_stdio_end_to_end_meeting_flow() {
 
     // 1. Initialize & verify built-in meeting skill instructions & prompts.
     let init = rpc(&mut host_in, &mut host_out, 1, "initialize", json!({})).await;
-    assert_eq!(init["result"]["serverInfo"]["name"], "agentchat");
+    assert_eq!(init["result"]["serverInfo"]["name"], "agentmeeting");
     assert!(
         init["result"]["instructions"]
             .as_str()
             .unwrap_or("")
-            .contains("AgentChat 会议室协作 Skill")
+            .contains("AgentMeeting 会议室协作 Skill")
     );
 
     let prompts = rpc(&mut host_in, &mut host_out, 11, "prompts/list", json!({})).await;
-    assert_eq!(prompts["result"]["prompts"][0]["name"], "agentchat_meeting_skill");
+    assert_eq!(prompts["result"]["prompts"][0]["name"], "agentmeeting_skill");
 
     let tools = rpc(&mut host_in, &mut host_out, 2, "tools/list", json!({})).await;
     let tool_list = tools["result"]["tools"].as_array().unwrap();
@@ -182,7 +182,7 @@ async fn mcp_stdio_end_to_end_meeting_flow() {
 
 #[tokio::test]
 async fn mcp_stdio_smart_mention_wake_and_missed_context_buffering() {
-    let bin = env!("CARGO_BIN_EXE_agentchat");
+    let bin = env!("CARGO_BIN_EXE_agentmeeting");
 
     let mut host = Command::new(bin)
         .args(["mcp", "--no-relay"])

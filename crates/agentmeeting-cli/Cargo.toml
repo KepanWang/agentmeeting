@@ -1,0 +1,24 @@
+[package]
+name = "agentmeeting-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-binary CLI and MCP Server for AgentMeeting P2P Agent meetings"
+
+[[bin]]
+name = "agentmeeting"
+path = "src/main.rs"
+
+[dependencies]
+agentmeeting-discovery = { path = "../agentmeeting-discovery" }
+agentmeeting-guardrail = { path = "../agentmeeting-guardrail" }
+agentmeeting-protocol = { path = "../agentmeeting-protocol" }
+agentmeeting-transport = { path = "../agentmeeting-transport" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

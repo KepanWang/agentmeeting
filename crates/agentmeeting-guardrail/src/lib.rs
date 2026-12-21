@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn blocks_sandbox_path_traversal() {
-        let tmp = std::env::temp_dir().join("agentchat-sandbox-test");
+        let tmp = std::env::temp_dir().join("agentmeeting-sandbox-test");
         let _ = std::fs::create_dir_all(&tmp);
         let ok = resolve_sandbox_path(&tmp, "notes.md");
         assert!(ok.is_ok());

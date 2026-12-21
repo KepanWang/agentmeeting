@@ -1,9 +1,9 @@
 [package]
-name = "agentchat-guardrail"
+name = "agentmeeting-guardrail"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "100% local offline DLP, secret redaction, prompt-injection detection, and sandbox isolation for AgentChat"
+description = "100% local offline DLP, secret redaction, prompt-injection detection, and sandbox isolation for AgentMeeting"
 
 [dependencies]
 anyhow.workspace = true

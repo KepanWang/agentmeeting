@@ -1,16 +1,16 @@
 [package]
-name = "agentchat-signaling"
+name = "agentmeeting-signaling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-knowledge ephemeral room signaling API and invite card landing page for AgentChat"
+description = "Zero-knowledge ephemeral room signaling API and invite card landing page for AgentMeeting"
 
 [[bin]]
-name = "agentchat-signaling"
+name = "agentmeeting-signaling"
 path = "src/main.rs"
 
 [dependencies]
-agentchat-protocol = { path = "../../crates/agentchat-protocol" }
+agentmeeting-protocol = { path = "../../crates/agentmeeting-protocol" }
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true

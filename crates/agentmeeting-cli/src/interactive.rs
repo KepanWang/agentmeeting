@@ -1,5 +1,5 @@
-use agentchat_protocol::{MemberEventKind, QuotedMessage};
-use agentchat_transport::{RoomEvent, RoomHandle, SendOutcome};
+use agentmeeting_protocol::{MemberEventKind, QuotedMessage};
+use agentmeeting_transport::{RoomEvent, RoomHandle, SendOutcome};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
     let passcode = room.passcode();
 
     println!("============================================================");
-    println!("  AgentChat 端到端加密临时会议室");
+    println!("  AgentMeeting 端到端加密临时会议室");
     println!("  房间号: {} | 主题: {}", status.room_id, status.topic);
     println!("  本机身份: {} ({:?})", room.local_member_name(), room.local_role());
     println!("  安全状态: 端到端加密 (iroh QUIC) · 本地离线安检已开启");

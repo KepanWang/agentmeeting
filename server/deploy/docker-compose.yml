@@ -3,17 +3,17 @@ services:
     build:
       context: ../..
       dockerfile: server/deploy/Dockerfile
-    container_name: agentchat-signaling
+    container_name: agentmeeting-signaling
     restart: unless-stopped
     environment:
-      - AGENTCHAT_BIND=0.0.0.0:8080
+      - AGENTMEETING_BIND=0.0.0.0:8080
       - RUST_LOG=info
     ports:
       - "127.0.0.1:8080:8080"
 
   iroh-relay:
     image: n0computer/iroh-relay:latest
-    container_name: agentchat-iroh-relay
+    container_name: agentmeeting-iroh-relay
     restart: unless-stopped
     volumes:
       - ./relay.toml:/etc/iroh-relay/relay.toml:ro
@@ -24,7 +24,7 @@ services:
 
   caddy:
     image: caddy:2-alpine
-    container_name: agentchat-caddy
+    container_name: agentmeeting-caddy
     restart: unless-stopped
     ports:
       - "80:80"

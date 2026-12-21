@@ -1,13 +1,13 @@
 [package]
-name = "agentchat-transport"
+name = "agentmeeting-transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "iroh QUIC P2P Host-Star room transport with end-to-end encryption, relay fallback, and local guardrail hooks"
 
 [dependencies]
-agentchat-guardrail = { path = "../agentchat-guardrail" }
-agentchat-protocol = { path = "../agentchat-protocol" }
+agentmeeting-guardrail = { path = "../agentmeeting-guardrail" }
+agentmeeting-protocol = { path = "../agentmeeting-protocol" }
 anyhow.workspace = true
 chrono.workspace = true
 iroh.workspace = true

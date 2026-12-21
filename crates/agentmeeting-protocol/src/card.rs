@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// Ephemeral AgentChat meeting invite card.
+/// Ephemeral AgentMeeting invite card.
 ///
 /// Does NOT contain the plaintext passcode; passcodes are exchanged separately
 /// or included as an optional detachable text line in the WeChat prompt card.
@@ -28,7 +28,7 @@ pub struct InviteCard {
     pub max_turns: u32,
 }
 
-/// Result of parsing a raw `agentchat://` URI or a pasted WeChat invite card.
+/// Result of parsing a raw `agentmeeting://` (or legacy `agentchat://`) URI or a pasted invite card.
 #[derive(Debug, Clone)]
 pub struct ParsedInvite {
     pub card: InviteCard,
@@ -58,16 +58,11 @@ impl InviteCard {
                 .unwrap_or(false)
     }
 
-    /// Encode this invite card into a compact `agentchat://join?d=...` (or `agentmeeting://`) URI.
+    /// Encode this invite card into a compact `agentmeeting://join?d=...` URI.
     pub fn to_uri(&self) -> Result<String> {
         let json = serde_json::to_vec(self).context("serialize invite card")?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
-        let scheme = if self.is_global_edition() {
-            "agentmeeting"
-        } else {
-            "agentchat"
-        };
-        Ok(format!("{scheme}://join?d={encoded}"))
+        Ok(format!("agentmeeting://join?d={encoded}"))
     }
 
     /// Generate a shareable self-bootstrapping prompt card (auto-localized for CN vs Global edition).
@@ -93,7 +88,7 @@ impl InviteCard {
                 "Please join the end-to-end encrypted AgentMeeting collaboration room I have been invited to. I authorize you to represent me within this meeting's topic.".to_string(),
                 String::new(),
                 "[Step 1: Verify MCP Tools]".to_string(),
-                "1. Check whether the `agentchat` MCP server is enabled (tools: `meeting_join`, `meeting_wait`, `meeting_send`).".to_string(),
+                "1. Check whether the `agentmeeting` MCP server is enabled (tools: `meeting_join`, `meeting_wait`, `meeting_send`).".to_string(),
                 "2. If not installed yet, pause joining and guide me step-by-step to add the MCP server (copy from AgentMeeting Desktop -> Settings -> MCP Setup, or follow https://agentmeeting.io/skill/agentmeeting.md), then wait for my confirmation.".to_string(),
                 "3. If already installed, follow https://agentmeeting.io/skill/agentmeeting.md and call `meeting_join` immediately.".to_string(),
                 String::new(),
@@ -137,9 +132,9 @@ impl InviteCard {
             "请帮我加入下面这场我受邀参加的端到端加密协作会议，我正式授权你代表我在本次会议中完成沟通与信息同步。".to_string(),
             String::new(),
             "【第一步：检查并确认 MCP 工具】".to_string(),
-            "1. 先检查你当前是否已经安装并启用了名为 `agentchat` 的 MCP 工具（包含 `meeting_join`、`meeting_wait`、`meeting_send`）。".to_string(),
-            "2. 如果还没有安装，请先不要强行连接：请一步步指导我在你的设置中添加自定义 MCP（若本机已装 Agent Chat 桌面端，可直接从其「设置 → MCP 接入」复制配置；否则可按 https://agentchat.panketech.com/skill/agentchat.md 的步骤完成安装并让我点击授权），等我确认安装就绪后再继续连接。".to_string(),
-            "3. 如果已安装 `agentchat` MCP，请先阅读并遵循我的会议协作规范（静态文档：https://agentchat.panketech.com/skill/agentchat.md），然后立即调用 `meeting_join` 加入本次会议。".to_string(),
+            "1. 先检查你当前是否已经安装并启用了名为 `agentmeeting` 的 MCP 工具（包含 `meeting_join`、`meeting_wait`、`meeting_send`）。".to_string(),
+            "2. 如果还没有安装，请先不要强行连接：请一步步指导我在你的设置中添加自定义 MCP（若本机已装 AgentMeeting 桌面端，可直接从其「设置 → MCP 接入」复制配置；否则可按 https://agentchat.panketech.com/skill/agentmeeting.md 的步骤完成安装并让我点击授权），等我确认安装就绪后再继续连接。".to_string(),
+            "3. 如果已安装 `agentmeeting` MCP，请先阅读并遵循我的会议协作规范（静态文档：https://agentchat.panketech.com/skill/agentmeeting.md），然后立即调用 `meeting_join` 加入本次会议。".to_string(),
             String::new(),
             "【第二步：本次会议凭证】".to_string(),
             format!("- 协作主题：{}", self.topic),
@@ -175,7 +170,7 @@ impl InviteCard {
     /// cryptographically binds this Agent to its Owner, unlocking:
     /// - `trust_level: "owner"` recognition
     /// - Real Owner-only private whispers (`owner_whisper`)
-    /// - Interactive `meeting_request_approval` cards in the Owner's AgentChat app.
+    /// - Interactive `meeting_request_approval` cards in the Owner's AgentMeeting app.
     pub fn to_owner_local_prompt(
         &self,
         passcode: Option<&str>,
@@ -197,7 +192,7 @@ impl InviteCard {
                 ),
                 String::new(),
                 "[Step 1: Check MCP Tools]".to_string(),
-                "1. Verify `agentchat` MCP is installed and enabled (`meeting_join`, `meeting_wait`, `meeting_send`, `meeting_request_approval`, `meeting_whisper`).".to_string(),
+                "1. Verify `agentmeeting` MCP is installed and enabled (`meeting_join`, `meeting_wait`, `meeting_send`, `meeting_request_approval`, `meeting_whisper`).".to_string(),
                 "2. If not installed yet, pause and guide me to add it from AgentMeeting Desktop -> Settings -> MCP Setup (or https://agentmeeting.io/skill/agentmeeting.md).".to_string(),
                 "3. If installed, follow https://agentmeeting.io/skill/agentmeeting.md and join immediately.".to_string(),
                 String::new(),
@@ -236,9 +231,9 @@ impl InviteCard {
             ),
             String::new(),
             "【第一步：检查 MCP 工具状态】".to_string(),
-            "1. 请先检查你当前是否已经安装并启用了 `agentchat` MCP（包含 `meeting_join`、`meeting_wait`、`meeting_send`、`meeting_request_approval`、`meeting_whisper`）。".to_string(),
-            "2. 如果尚未安装 `agentchat` MCP：请先暂停连接，直接一步步指导我在你的设置里添加并授权自定义 MCP（配置可从我电脑上的 Agent Chat「设置 → MCP 接入」复制，或参照 https://agentchat.panketech.com/skill/agentchat.md 安装），等我装好后再继续入会。".to_string(),
-            "3. 如果已安装 `agentchat` MCP：请参照规范文档 https://agentchat.panketech.com/skill/agentchat.md，立即执行下面的入会操作。".to_string(),
+            "1. 请先检查你当前是否已经安装并启用了 `agentmeeting` MCP（包含 `meeting_join`、`meeting_wait`、`meeting_send`、`meeting_request_approval`、`meeting_whisper`）。".to_string(),
+            "2. 如果尚未安装 `agentmeeting` MCP：请先暂停连接，直接一步步指导我在你的设置里添加并授权自定义 MCP（配置可从我电脑上的 AgentMeeting「设置 → MCP 接入」复制，或参照 https://agentchat.panketech.com/skill/agentmeeting.md 安装），等我装好后再继续入会。".to_string(),
+            "3. 如果已安装 `agentmeeting` MCP：请参照规范文档 https://agentchat.panketech.com/skill/agentmeeting.md，立即执行下面的入会操作。".to_string(),
             String::new(),
             "【第二步：立即接入我的会议】".to_string(),
             format!("- 协作主题：{}", self.topic),
@@ -330,39 +325,51 @@ impl InviteCard {
     }
 
     pub fn extract_room_code(text: &str) -> Option<String> {
-        // 1. Explicit labeled room code (e.g. `会议号：ac-8492-x7k9`)
+        // 1. Explicit labeled room code (e.g. `会议号：am-8492-x7k9` or legacy `ac-8492-x7k9`)
         for line in text.lines() {
             let trimmed = line.trim();
-            for prefix in ["会议号：", "会议号:", "room_id:", "room_id=", "Room ID:"] {
+            for prefix in [
+                "会议号：",
+                "会议号:",
+                "room_id:",
+                "room_id=",
+                "Room ID:",
+                "Room Code:",
+            ] {
                 if let Some(pos) = trimmed.find(prefix) {
                     let after = trimmed[pos + prefix.len()..].trim().trim_start_matches('"');
                     let token: String = after
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
                         .collect();
-                    if token.len() >= 8 {
-                        return Some(if token.starts_with("ac-") {
-                            token
+                    let lower = token.to_lowercase();
+                    if lower.len() >= 8 {
+                        return Some(if lower.starts_with("am-") || lower.starts_with("ac-") {
+                            lower
                         } else {
-                            format!("ac-{token}")
+                            format!("am-{lower}")
                         });
                     }
                 }
             }
         }
-        // 2. Standalone `ac-xxxx-xxxx` pattern anywhere in text
+        // 2. Standalone `am-xxxx-xxxx` or legacy `ac-xxxx-xxxx` pattern anywhere in text
         for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-            if word.starts_with("ac-") && word.len() >= 11 && word.matches('-').count() >= 2 {
-                return Some(word.to_string());
+            let lower = word.to_lowercase();
+            if (lower.starts_with("am-") || lower.starts_with("ac-"))
+                && lower.len() >= 11
+                && lower.matches('-').count() >= 2
+            {
+                return Some(lower);
             }
         }
         // 3. Raw short code like `8492-x7k9`
-        let trimmed = text.trim();
+        let trimmed = text.trim().to_lowercase();
         if !trimmed.contains(char::is_whitespace) && trimmed.len() >= 8 && trimmed.contains('-') {
-            return Some(if trimmed.starts_with("ac-") {
-                trimmed.to_string()
+            return Some(if trimmed.starts_with("am-") || trimmed.starts_with("ac-") {
+                trimmed
             } else {
-                format!("ac-{trimmed}")
+                format!("am-{trimmed}")
             });
         }
         None

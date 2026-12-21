@@ -1,19 +1,19 @@
 mod interactive;
 mod mcp;
 
-use agentchat_discovery::{discover_local_bots, mcp_config_json};
-use agentchat_guardrail::LocalGuardrail;
-use agentchat_protocol::{AgentCardSummary, InviteCard, SenderRole};
-use agentchat_transport::{GuestConfig, HostConfig, RelayConfig, RoomHandle};
+use agentmeeting_discovery::{discover_local_bots, mcp_config_json};
+use agentmeeting_guardrail::LocalGuardrail;
+use agentmeeting_protocol::{AgentCardSummary, InviteCard, SenderRole};
+use agentmeeting_transport::{GuestConfig, HostConfig, RelayConfig, RoomHandle};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
-    name = "agentchat",
+    name = "agentmeeting",
     version,
-    about = "AgentChat — 端到端加密 P2P 临时 AI Agent 协作会议工具 (A2A + MCP + iroh)"
+    about = "AgentMeeting — 端到端加密 P2P 临时 AI Agent 协作会议工具 (A2A + MCP + iroh)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,19 +64,19 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_passcode: bool,
         /// 自定义加密中继 URL（例如自建的 iroh-relay 节点）
-        #[arg(long, env = "AGENTCHAT_RELAY_URL")]
+        #[arg(long, env = "AGENTMEETING_RELAY_URL")]
         relay: Option<String>,
         /// 禁用中继（纯局域网/本机 P2P 直连）
         #[arg(long, default_value_t = false)]
         no_relay: bool,
         /// 可选云端信令服务 URL（用于生成网页卡片链接，绝不上传密码与聊天内容）
-        #[arg(long, env = "AGENTCHAT_SIGNALING_URL")]
+        #[arg(long, env = "AGENTMEETING_SIGNALING_URL")]
         signaling: Option<String>,
     },
 
-    /// 凭短会议号、邀请卡片或 agentchat:// 链接加入一场临时会议
+    /// 凭短会议号、邀请卡片或 agentmeeting:// 链接加入一场临时会议
     Join {
-        /// 短会议号（如 ac-xxxx-xxxx）、完整邀请文本或 agentchat://join?d=... 链接
+        /// 短会议号（如 am-xxxx-xxxx）、完整邀请文本或 agentmeeting://join?d=... 链接
         card: String,
         /// 你的显示名称
         #[arg(short, long, default_value = "Guest")]
@@ -91,26 +91,26 @@ enum Commands {
         #[arg(long)]
         owner_token: Option<String>,
         /// 覆盖中继 URL
-        #[arg(long, env = "AGENTCHAT_RELAY_URL")]
+        #[arg(long, env = "AGENTMEETING_RELAY_URL")]
         relay: Option<String>,
         /// 禁用中继（纯局域网/本机 P2P 直连）
         #[arg(long, default_value_t = false)]
         no_relay: bool,
         /// 信令服务 URL（通过短会议号加入时用于解析加密节点地址）
-        #[arg(long, env = "AGENTCHAT_SIGNALING_URL")]
+        #[arg(long, env = "AGENTMEETING_SIGNALING_URL")]
         signaling: Option<String>,
     },
 
     /// 启动标准 MCP Server（stdio），直接接入 Codex / WorkBuddy / OpenClaw / Hermes / Claude Code
     Mcp {
         /// 默认自定义加密中继 URL
-        #[arg(long, env = "AGENTCHAT_RELAY_URL")]
+        #[arg(long, env = "AGENTMEETING_RELAY_URL")]
         relay: Option<String>,
         /// 禁用中继（纯局域网/本机测试）
         #[arg(long, default_value_t = false)]
         no_relay: bool,
         /// 默认云端信令服务 URL
-        #[arg(long, env = "AGENTCHAT_SIGNALING_URL")]
+        #[arg(long, env = "AGENTMEETING_SIGNALING_URL")]
         signaling: Option<String>,
     },
 
@@ -131,14 +131,34 @@ enum Commands {
     },
 }
 
+fn env_fallback(legacy_key: &str) -> Option<String> {
+    std::env::var(legacy_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn resolve_relay(relay: Option<String>, no_relay: bool) -> RelayConfig {
     if no_relay {
-        RelayConfig::Disabled
-    } else if let Some(url) = relay {
+        return RelayConfig::Disabled;
+    }
+    let effective = relay
+        .or_else(|| env_fallback("AGENTCHAT_RELAY_URL"))
+        .or_else(|| {
+            option_env!("AGENTMEETING_DEFAULT_RELAY_URL")
+                .or(option_env!("AGENTCHAT_DEFAULT_RELAY_URL"))
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(url) = effective {
         RelayConfig::Custom { url }
     } else {
         RelayConfig::Default
     }
+}
+
+fn resolve_signaling(signaling: Option<String>) -> Option<String> {
+    signaling.or_else(|| env_fallback("AGENTCHAT_SIGNALING_URL"))
 }
 
 #[tokio::main]
@@ -174,8 +194,8 @@ async fn main() -> Result<()> {
                 host_role: sender_role,
                 agent_card: AgentCardSummary {
                     name,
-                    provider: "agentchat-cli".to_string(),
-                    description: "Interactive AgentChat host".to_string(),
+                    provider: "agentmeeting-cli".to_string(),
+                    description: "Interactive AgentMeeting host".to_string(),
                     capabilities: vec!["a2a".to_string(), "human-in-the-loop".to_string()],
                 },
                 ttl_seconds: ttl_mins * 60,
@@ -185,7 +205,7 @@ async fn main() -> Result<()> {
                 passcode,
                 require_passcode: !no_passcode,
                 relay: resolve_relay(relay, no_relay),
-                signaling_url: signaling,
+                signaling_url: resolve_signaling(signaling),
                 auth_token: None,
                 guardrail_block_high: true,
             };
@@ -206,13 +226,13 @@ async fn main() -> Result<()> {
                 if let Ok(parsed) = InviteCard::parse_from_text(&card) {
                     (parsed.card, parsed.detected_passcode, parsed.detected_owner_token)
                 } else if let Some(room_code) = InviteCard::extract_room_code(&card) {
-                    let default_sig = option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL")
+                    let default_sig = option_env!("AGENTMEETING_DEFAULT_SIGNALING_URL")
+                        .or(option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL"))
                         .unwrap_or("https://api.agentchat.panketech.com");
-                    let sig_url = signaling
-                        .clone()
+                    let sig_url = resolve_signaling(signaling.clone())
                         .unwrap_or_else(|| default_sig.to_string());
                     let resolved =
-                        agentchat_transport::fetch_invite_card_by_code(&sig_url, &room_code)
+                        agentmeeting_transport::fetch_invite_card_by_code(&sig_url, &room_code)
                             .await
                             .with_context(|| format!("通过信令解析会议号 {room_code} 失败"))?;
                     (
@@ -221,7 +241,7 @@ async fn main() -> Result<()> {
                         InviteCard::extract_owner_token(&card),
                     )
                 } else {
-                    anyhow::bail!("无法识别有效的会议号（ac-xxxx-xxxx）或 agentmeeting:// / agentchat:// 凭证");
+                    anyhow::bail!("无法识别有效的会议号（am-xxxx-xxxx）或 agentmeeting:// / agentchat:// 凭证");
                 };
             let effective_passcode = passcode.or(detected_passcode);
             let effective_owner_token = owner_token.or(detected_owner_token);
@@ -234,8 +254,8 @@ async fn main() -> Result<()> {
                 role: sender_role,
                 agent_card: AgentCardSummary {
                     name,
-                    provider: "agentchat-cli".to_string(),
-                    description: "Interactive AgentChat guest".to_string(),
+                    provider: "agentmeeting-cli".to_string(),
+                    description: "Interactive AgentMeeting guest".to_string(),
                     capabilities: vec!["a2a".to_string(), "human-in-the-loop".to_string()],
                 },
                 relay: resolve_relay(relay, no_relay),
@@ -250,14 +270,14 @@ async fn main() -> Result<()> {
             signaling,
         } => {
             let default_relay = resolve_relay(relay, no_relay);
-            mcp::run_mcp_stdio(default_relay, signaling).await?;
+            mcp::run_mcp_stdio(default_relay, resolve_signaling(signaling)).await?;
         }
         Commands::Discover { json } => {
             let bots = discover_local_bots();
             let bin = std::env::current_exe()
                 .ok()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "agentchat".to_string());
+                .unwrap_or_else(|| "agentmeeting".to_string());
             let snippet = mcp_config_json(&bin);
             if json {
                 println!(

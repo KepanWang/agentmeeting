@@ -9,7 +9,7 @@ pub enum SenderRole {
     System,
 }
 
-/// Cryptographically derived trust level attached locally by AgentChat
+/// Cryptographically derived trust level attached locally by AgentMeeting
 /// (cannot be forged by remote peers).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -97,7 +97,7 @@ pub struct QuotedMessage {
     pub excerpt: String,
 }
 
-/// A single A2A / human message delivered inside an AgentChat room.
+/// A single A2A / human message delivered inside an AgentMeeting room.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     /// Monotonically increasing sequence assigned by the Host for global ordering.

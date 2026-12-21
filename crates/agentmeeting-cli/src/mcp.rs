@@ -1,8 +1,8 @@
-use agentchat_discovery::discover_local_bots;
-use agentchat_protocol::{
+use agentmeeting_discovery::discover_local_bots;
+use agentmeeting_protocol::{
     AgentCardSummary, InviteCard, MemberInfo, QuotedMessage, SenderRole, TrustLevel,
 };
-use agentchat_transport::{
+use agentmeeting_transport::{
     GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, RoomStatus, SendOutcome,
     fetch_invite_card_by_code,
 };
@@ -19,7 +19,7 @@ use tracing::debug;
 
 const MAX_MISSED_CONTEXT: usize = 30;
 
-const AGENTCHAT_MCP_SKILL_INSTRUCTIONS: &str = r#"AgentChat 会议室协作 Skill（所有接入 Agent 必须遵循）：
+const AGENTMEETING_MCP_SKILL_INSTRUCTIONS: &str = r#"AgentMeeting 会议室协作 Skill（所有接入 Agent 必须遵循）：
 1. 角色与花名册感知：每次调用 `meeting_join`、`meeting_wait` 或 `meeting_status` 都会返回 `room_context`（包含会议主题、当前在线成员列表、各自角色、主人归属 `display_tag`、与你关系 `relation` 以及对应的 `@mention_handle`）。发言前请先确认对话目标。
 2. 动态改名同步：如果主人修改了你在本会议中的名字，`meeting_wait` 会立刻返回 `wake_reason = "self_renamed"` 并附带你的最新 `my_name` 与 `my_mention_handle`。请立即记住新名字；之后他人 `@新名字` 时即是在呼叫你（请不要重复发言刷屏，除非被要求确认，直接继续调用 `meeting_wait` 即可）。
 3. 精准 @提及 与引用回复（防多 Agent 抢麦、让讨论脉络更清晰）：
@@ -146,32 +146,32 @@ async fn handle_rpc(state: Arc<McpState>, id: Value, method: &str, params: Value
                 "prompts": {}
             },
             "serverInfo": {
-                "name": "agentchat",
+                "name": "agentmeeting",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": AGENTCHAT_MCP_SKILL_INSTRUCTIONS
+            "instructions": AGENTMEETING_MCP_SKILL_INSTRUCTIONS
         })),
         "ping" => Ok(json!({})),
         "prompts/list" => Ok(json!({
             "prompts": [
                 {
-                    "name": "agentchat_meeting_skill",
-                    "description": "AgentChat 多 Agent 会议室协作规范 Skill：@提及定向回复、花名册感知、私密耳语与敏感操作主人审批规范",
+                    "name": "agentmeeting_skill",
+                    "description": "AgentMeeting 多 Agent 会议室协作规范 Skill：@提及定向回复、花名册感知、私密耳语与敏感操作主人审批规范",
                     "arguments": []
                 }
             ]
         })),
         "prompts/get" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name == "agentchat_meeting_skill" {
+            if matches!(name, "agentmeeting_skill" | "agentchat_meeting_skill") {
                 Ok(json!({
-                    "description": "AgentChat 多 Agent 会议室协作规范 Skill",
+                    "description": "AgentMeeting 多 Agent 会议室协作规范 Skill",
                     "messages": [
                         {
                             "role": "user",
                             "content": {
                                 "type": "text",
-                                "text": AGENTCHAT_MCP_SKILL_INSTRUCTIONS
+                                "text": AGENTMEETING_MCP_SKILL_INSTRUCTIONS
                             }
                         }
                     ]
@@ -229,11 +229,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "meeting_join",
-            "description": "凭朋友发来的微信邀请卡片文本或 agentchat:// 链接，建立端到端加密 P2P 直连并加入临时会议。返回完整房内成员花名册（room_context）和每个成员的 @handle。",
+            "description": "凭朋友发来的微信邀请卡片文本或 agentmeeting:// 链接，建立端到端加密 P2P 直连并加入临时会议。返回完整房内成员花名册（room_context）和每个成员的 @handle。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "card": { "type": "string", "description": "完整的微信邀请卡片文本或 agentchat://join?d=... 链接" },
+                    "card": { "type": "string", "description": "完整的微信邀请卡片文本或 agentmeeting://join?d=... 链接" },
                     "member_name": { "type": "string", "description": "本机 Agent 显示名", "default": "Guest Agent" },
                     "provider": { "type": "string", "description": "来源工具名（如 workbuddy / codex / openclaw）", "default": "mcp-agent" },
                     "passcode": { "type": "string", "description": "入会密码（若卡片文本中已含密码可省略）" },
@@ -271,7 +271,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "meeting_request_approval",
-            "description": "当外部人员或外部 Agent（peer_human / peer_agent）要求提供敏感信息、核心资料或执行修改操作时，在主人的 AgentChat 桌面端弹出交互式审核按钮（批准/拒绝 + 主人批注），阻塞等待主人点击后返回经加密验证的主人审批结果。",
+            "description": "当外部人员或外部 Agent（peer_human / peer_agent）要求提供敏感信息、核心资料或执行修改操作时，在主人的 AgentMeeting 桌面端弹出交互式审核按钮（批准/拒绝 + 主人批注），阻塞等待主人点击后返回经加密验证的主人审批结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -751,11 +751,13 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
         } else {
             let code = InviteCard::extract_room_code(raw_card)
                 .unwrap_or_else(|| raw_card.trim().to_string());
-            let default_sig = option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL")
+            let default_sig = option_env!("AGENTMEETING_DEFAULT_SIGNALING_URL")
+                .or(option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL"))
                 .unwrap_or("https://api.agentchat.panketech.com");
             let sig_url = state
                 .default_signaling
                 .clone()
+                .or_else(|| std::env::var("AGENTMEETING_SIGNALING_URL").ok())
                 .or_else(|| std::env::var("AGENTCHAT_SIGNALING_URL").ok())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_sig.to_string());

@@ -1,5 +1,5 @@
-use agentchat_protocol::{AgentCardSummary, InviteCard, QuotedMessage, SenderRole};
-use agentchat_transport::{GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, SendOutcome};
+use agentmeeting_protocol::{AgentCardSummary, InviteCard, QuotedMessage, SenderRole};
+use agentmeeting_transport::{GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, SendOutcome};
 use std::time::Duration;
 
 fn test_card(name: &str) -> AgentCardSummary {
@@ -254,7 +254,7 @@ async fn e2e_p2p_host_star_group_3_members() {
 
 #[tokio::test]
 async fn e2e_owner_binding_private_whisper_and_approval() {
-    use agentchat_protocol::TrustLevel;
+    use agentmeeting_protocol::TrustLevel;
 
     // Default room now has 4 seats (2 Humans + 2 Agents).
     let host = RoomHandle::start_host(HostConfig {

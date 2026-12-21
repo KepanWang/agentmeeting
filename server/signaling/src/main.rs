@@ -259,8 +259,8 @@ impl Default for ClientVersionManifest {
             min_supported_version: "0.6.0".to_string(),
             release_notes: "新增右下角新版本发现悬浮卡片与常驻更新徽章，支持每 30 分钟后台静默检测更新并一键下载安装。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentchat.panketech.com/downloads/AgentMeeting_0.6.1_aarch64.dmg".to_string(),
-                windows_x64: "https://agentchat.panketech.com/downloads/AgentMeeting_0.6.1_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_aarch64.dmg".to_string(),
+                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_x64-setup.exe".to_string(),
             },
         }
     }

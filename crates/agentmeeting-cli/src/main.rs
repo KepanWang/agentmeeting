@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
                 } else if let Some(room_code) = InviteCard::extract_room_code(&card) {
                     let default_sig = option_env!("AGENTMEETING_DEFAULT_SIGNALING_URL")
                         .or(option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL"))
-                        .unwrap_or("https://api.agentchat.panketech.com");
+                        .unwrap_or("https://api.agentmeeting.panketech.com");
                     let sig_url = resolve_signaling(signaling.clone())
                         .unwrap_or_else(|| default_sig.to_string());
                     let resolved =

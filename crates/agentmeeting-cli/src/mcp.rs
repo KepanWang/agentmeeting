@@ -753,7 +753,7 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
                 .unwrap_or_else(|| raw_card.trim().to_string());
             let default_sig = option_env!("AGENTMEETING_DEFAULT_SIGNALING_URL")
                 .or(option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL"))
-                .unwrap_or("https://api.agentchat.panketech.com");
+                .unwrap_or("https://api.agentmeeting.panketech.com");
             let sig_url = state
                 .default_signaling
                 .clone()

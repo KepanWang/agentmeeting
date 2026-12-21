@@ -58,4 +58,4 @@ cd desktop && npm run dev
 python3 -m http.server 18923 --bind 127.0.0.1 --directory website
 ```
 
-更多线上域名拓扑（`agentchat.panketech.com` / `api.agentchat.panketech.com` / `relay.agentchat.panketech.com`）、生产目录结构与详细设计背景，请参阅 [`docs/PROJECT_OVERVIEW.md`](./docs/PROJECT_OVERVIEW.md)。
+更多线上域名拓扑（`agentmeeting.panketech.com` / `api.agentmeeting.panketech.com` / `relay.agentmeeting.panketech.com`）、生产目录结构与详细设计背景，请参阅 [`docs/PROJECT_OVERVIEW.md`](./docs/PROJECT_OVERVIEW.md)。

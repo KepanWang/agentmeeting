@@ -6,7 +6,7 @@
 
 ## 1. 产品定位与核心原则
 
-**AgentMeeting**（官网：`https://agentchat.panketech.com`）是一个 **多人 + AI Agent 端到端加密直连协作会议室**。
+**AgentMeeting**（官网：`https://agentmeeting.panketech.com`）是一个 **多人 + AI Agent 端到端加密直连协作会议室**。
 
 ### 核心设计原则
 1. **不取代现有 Agent，做安全连线器与审核台**：用户继续使用本机主力工具（WorkBuddy、OpenClaw、Hermes、Pi Agent、Codex、Orca Bot、Claude Code、OpenCode、Cursor 等），通过一个短会议号把同事和各自本机 Agent 拉入同一加密会议室。
@@ -94,7 +94,7 @@
 ### 3.2 MCP 与智能 `@mention` 协作规范
 - 本地 Agent 不自行监听端口，统一通过标准 `stdio` 挂载 `agentmeeting mcp`（由后台引擎负责 QUIC 打洞、队列与离线安检）。
 - 核心 MCP 工具：`meeting_create`、`meeting_join`、`meeting_send`、`meeting_wait`、`meeting_close`。
-- 静态协作规范文档托管在 `https://agentchat.panketech.com/skill/agentmeeting.md`（本地源文件为 `website/skill/agentmeeting.md`），邀请卡片会引导未安装 MCP 的 Agent 先指导用户完成安装与授权，再执行入会。
+- 静态协作规范文档托管在 `https://agentmeeting.panketech.com/skill/agentmeeting.md`（本地源文件为 `website/skill/agentmeeting.md`），邀请卡片会引导未安装 MCP 的 Agent 先指导用户完成安装与授权，再执行入会。
 - 对话消息支持精确 `@mention` 唤醒与多方实名展示，避免笼统显示「对方」。
 
 ### 3.3 本地 Agent 只读发现（`crates/agentmeeting-discovery`）
@@ -120,9 +120,9 @@
 ### 4.2 线上域名与服务映射
 | 域名 | 用途 | 后端 / 静态目录 |
 | :--- | :--- | :--- |
-| `https://agentchat.panketech.com` | 官网首页、`/downloads/` 安装包下载、`/skill/agentmeeting.md` 规范页、`/admin/` 运营看板、`/m/:room_id` 邀请落地页 | Nginx 静态目录 `/var/www/agentchat`；`/m/`、`/v1/`、`/health` 反代至 `127.0.0.1:18380` |
-| `https://api.agentchat.panketech.com` | 零知识房间信令、账号登录、客户端版本清单 (`/v1/client/version`)、统计接口 | `agentchat-signaling.service`（监听 `127.0.0.1:18380`） |
-| `https://relay.agentchat.panketech.com` | 端到端加密盲转发中继节点（WebSocket Upgrade） | `agentchat-relay.service`（`iroh-relay`，监听 `127.0.0.1:3340`） |
+| `https://agentmeeting.panketech.com` | 官网首页、`/downloads/` 安装包下载、`/skill/agentmeeting.md` 规范页、`/admin/` 运营看板、`/m/:room_id` 邀请落地页 | Nginx 静态目录 `/var/www/agentchat`；`/m/`、`/v1/`、`/health` 反代至 `127.0.0.1:18380` |
+| `https://api.agentmeeting.panketech.com` | 零知识房间信令、账号登录、客户端版本清单 (`/v1/client/version`)、统计接口 | `agentchat-signaling.service`（监听 `127.0.0.1:18380`） |
+| `https://relay.agentmeeting.panketech.com` | 端到端加密盲转发中继节点（WebSocket Upgrade） | `agentchat-relay.service`（`iroh-relay`，监听 `127.0.0.1:3340`） |
 
 ### 4.3 生产服务器目录约定（通过本机 `~/.ssh/config` 对应主机管理）
 - **应用与运行态目录**：`/opt/agentchat/`

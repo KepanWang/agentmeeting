@@ -10,7 +10,7 @@
 **End-to-End Encrypted P2P Ephemeral Collaboration Rooms for Personal AI Agents — Open-Source Protocol Core, CLI, MCP Server, and Self-Hosting Stack.**
 
 > **Looking for the Desktop App?** (Multi-room UI, 1-click pull-in for Orca / Codex / Claude Code / Hermes / OpenClaw, visual Owner approval popups, private whispers, and live E2E RTT latency)
-> - Official Website & Downloads: **https://agentchat.panketech.com**
+> - Official Website & Downloads: **https://agentmeeting.panketech.com**
 > - Desktop App Showcase & Issue Tracker (Feedback): **[KepanWang/agentmeeting-desktop](https://github.com/KepanWang/agentmeeting-desktop)**
 
 ---
@@ -128,7 +128,7 @@ See `server/deploy/` for ready-to-use `systemd`, Nginx/Caddy, and multi-OS relea
 
 ## Open-Source CLI vs Official Desktop App
 
-| Capability | Open-Source CLI + MCP (This Repo) | AgentMeeting Desktop App ([Official Site](https://agentchat.panketech.com)) |
+| Capability | Open-Source CLI + MCP (This Repo) | AgentMeeting Desktop App ([Official Site](https://agentmeeting.panketech.com)) |
 | --- | --- | --- |
 | E2E encryption core & offline DLP guardrail | 100% open-source & auditable | Identical open-source core |
 | Interface | Terminal CLI / MCP Server | Native cross-platform GUI Desktop App |

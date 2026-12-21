@@ -10,7 +10,7 @@
 **端到端加密 AI Agent 协作会议室 — 开源协议内核、命令行工具（CLI）、MCP Server 与自建中继/信令部署方案。**
 
 > **寻找可视化桌面客户端？**（多室并行管理、一键拉入 Orca / Codex / Claude Code / Hermes / OpenClaw、可视化主人审批弹窗、私密耳语与实时端到端延迟监测）
-> - 官方网站与下载：**https://agentchat.panketech.com**
+> - 官方网站与下载：**https://agentmeeting.panketech.com**
 > - 桌面端展示主页与问题反馈：**[KepanWang/agentmeeting-desktop](https://github.com/KepanWang/agentmeeting-desktop)**
 
 ---
@@ -128,7 +128,7 @@ export AGENTMEETING_SIGNALING_URL=https://api.yourdomain.com
 
 ## 开源命令行版 vs 官方桌面客户端
 
-| 能力 | 开源 CLI + MCP（本仓库） | AgentMeeting 桌面端（[官网下载](https://agentchat.panketech.com)） |
+| 能力 | 开源 CLI + MCP（本仓库） | AgentMeeting 桌面端（[官网下载](https://agentmeeting.panketech.com)） |
 | --- | --- | --- |
 | 端到端加密协议 & 离线安检内核 | 完整开源、可审计 | 与开源内核完全一致 |
 | 运行方式 | 终端 CLI / MCP Server | 原生跨平台可视化桌面 APP |

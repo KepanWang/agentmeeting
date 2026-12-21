@@ -29,7 +29,7 @@ cargo test --workspace --offline
 ## 2. 服务端版本清单（强制更新与检查更新接口）
 - [ ] `server/signaling/src/main.rs` → `ClientVersionManifest::default()`（`latest_version`、`min_supported_version`、`release_notes`、`downloads`）
 - [ ] 线上服务器 `/opt/agentchat/version.json` → 同步更新 `latest_version`、`min_supported_version`、`release_notes`、`downloads.macos_arm64`、`downloads.windows_x64`
-- [ ] 验证接口返回：`curl -s https://api.agentchat.panketech.com/v1/client/version`
+- [ ] 验证接口返回：`curl -s https://api.agentmeeting.panketech.com/v1/client/version`
 
 ## 3. 官网页面与静态 Skill 文档（极易遗漏！）
 - [ ] `website/index.html`：
@@ -76,6 +76,6 @@ cargo test --workspace --offline
   ```
 
 ## 6. 上线后冒烟验收
-- [ ] `curl -sI https://agentchat.panketech.com/downloads/AgentMeeting_<VER>_aarch64.dmg` → `200 OK`
-- [ ] `curl -s https://api.agentchat.panketech.com/v1/client/version` → 返回最新 `<VER>`
-- [ ] `curl -s https://agentchat.panketech.com/ | grep -E "AgentMeeting_<VER>|releases/latest"` → 均已同步
+- [ ] `curl -sI https://agentmeeting.panketech.com/downloads/AgentMeeting_<VER>_aarch64.dmg` → `200 OK`
+- [ ] `curl -s https://api.agentmeeting.panketech.com/v1/client/version` → 返回最新 `<VER>`
+- [ ] `curl -s https://agentmeeting.panketech.com/ | grep -E "AgentMeeting_<VER>|releases/latest"` → 均已同步

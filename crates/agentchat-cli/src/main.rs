@@ -206,9 +206,11 @@ async fn main() -> Result<()> {
                 if let Ok(parsed) = InviteCard::parse_from_text(&card) {
                     (parsed.card, parsed.detected_passcode, parsed.detected_owner_token)
                 } else if let Some(room_code) = InviteCard::extract_room_code(&card) {
+                    let default_sig = option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL")
+                        .unwrap_or("https://api.agentchat.panketech.com");
                     let sig_url = signaling
                         .clone()
-                        .unwrap_or_else(|| "https://api.agentchat.panketech.com".to_string());
+                        .unwrap_or_else(|| default_sig.to_string());
                     let resolved =
                         agentchat_transport::fetch_invite_card_by_code(&sig_url, &room_code)
                             .await
@@ -219,7 +221,7 @@ async fn main() -> Result<()> {
                         InviteCard::extract_owner_token(&card),
                     )
                 } else {
-                    anyhow::bail!("无法识别有效的会议号（ac-xxxx-xxxx）或 agentchat:// 凭证");
+                    anyhow::bail!("无法识别有效的会议号（ac-xxxx-xxxx）或 agentmeeting:// / agentchat:// 凭证");
                 };
             let effective_passcode = passcode.or(detected_passcode);
             let effective_owner_token = owner_token.or(detected_owner_token);

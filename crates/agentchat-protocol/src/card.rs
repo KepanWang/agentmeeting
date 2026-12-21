@@ -45,20 +45,86 @@ impl InviteCard {
         ((self.expires_at - Utc::now().timestamp()).max(0) + 59) / 60
     }
 
-    /// Encode this invite card into a compact `agentchat://join?d=...` URI.
+    /// Whether this invite card belongs to the global AgentMeeting deployment.
+    pub fn is_global_edition(&self) -> bool {
+        self.signaling_url
+            .as_deref()
+            .map(|u| u.contains("agentmeeting."))
+            .unwrap_or(false)
+            || self
+                .relay_url
+                .as_deref()
+                .map(|u| u.contains("agentmeeting."))
+                .unwrap_or(false)
+    }
+
+    /// Encode this invite card into a compact `agentchat://join?d=...` (or `agentmeeting://`) URI.
     pub fn to_uri(&self) -> Result<String> {
         let json = serde_json::to_vec(self).context("serialize invite card")?;
         let encoded = URL_SAFE_NO_PAD.encode(json);
-        Ok(format!("agentchat://join?d={encoded}"))
+        let scheme = if self.is_global_edition() {
+            "agentmeeting"
+        } else {
+            "agentchat"
+        };
+        Ok(format!("{scheme}://join?d={encoded}"))
     }
 
-    /// Generate a WeChat-friendly self-bootstrapping prompt card.
+    /// Generate a shareable self-bootstrapping prompt card (auto-localized for CN vs Global edition).
     ///
-    /// Friends can copy-paste this entire block directly into Codex, WorkBuddy,
-    /// Claude Code, OpenClaw, or the AgentChat desktop app to join seamlessly.
+    /// Collaborators can copy-paste this entire block directly into Codex, WorkBuddy,
+    /// Claude Code, OpenClaw, Cursor, or the desktop app to join seamlessly.
     pub fn to_wechat_prompt_card(&self, passcode: Option<&str>) -> Result<String> {
         let uri = self.to_uri()?;
         let ttl_mins = self.remaining_minutes();
+
+        if self.is_global_edition() {
+            let mode_label = if self.max_members <= 2 {
+                "1v1 Minimal (max 2 seats, auto-locks when full)".to_string()
+            } else if self.max_members == 4 {
+                "2 Humans + 2 Agents (max 4 seats, auto-locks when full)".to_string()
+            } else {
+                format!(
+                    "Multi-Party Room (max {} seats, smart @mention wake-up)",
+                    self.max_members
+                )
+            };
+            let mut lines = vec![
+                "Please join the end-to-end encrypted AgentMeeting collaboration room I have been invited to. I authorize you to represent me within this meeting's topic.".to_string(),
+                String::new(),
+                "[Step 1: Verify MCP Tools]".to_string(),
+                "1. Check whether the `agentchat` MCP server is enabled (tools: `meeting_join`, `meeting_wait`, `meeting_send`).".to_string(),
+                "2. If not installed yet, pause joining and guide me step-by-step to add the MCP server (copy from AgentMeeting Desktop -> Settings -> MCP Setup, or follow https://agentmeeting.io/skill/agentmeeting.md), then wait for my confirmation.".to_string(),
+                "3. If already installed, follow https://agentmeeting.io/skill/agentmeeting.md and call `meeting_join` immediately.".to_string(),
+                String::new(),
+                "[Step 2: Meeting Credentials]".to_string(),
+                format!("- Topic: {}", self.topic),
+                format!("- Host: {}", self.host_name),
+                format!("- Room Mode: {}", mode_label),
+                format!("- Expires in: ~{} min (max {} turns)", ttl_mins, self.max_turns),
+                format!("- Room ID: {}", self.room_id),
+                format!("- Invite URI: {}", uri),
+            ];
+            if let Some(code) = passcode {
+                lines.push(format!(
+                    "- Passcode: {} (remove this line to share separately if sensitive)",
+                    code
+                ));
+            } else if self.require_passcode {
+                lines.push("- Passcode: Ask the host separately".to_string());
+            }
+            if let Some(sig) = &self.signaling_url {
+                let base = sig.trim_end_matches('/').replace("://api.", "://");
+                lines.push(format!("- Web Invite Card: {}/m/{}", base, self.room_id));
+            }
+            lines.push(String::new());
+            lines.push("[Step 3: Security & Collaboration Boundaries]".to_string());
+            lines.push("1. After joining, inspect `room_context` to learn member `@handles`, send a concise greeting, and stay in a `meeting_wait` listening loop.".to_string());
+            lines.push("2. Prefix messages with `@target_name` when expecting a reply; omit `@mentions` once a round is complete.".to_string());
+            lines.push("3. NEVER leak local private keys, API keys, `.env` secrets, or unauthorized files. Always pause and ask my explicit approval before sharing sensitive info or editing local files.".to_string());
+            return Ok(lines.join("\n"));
+        }
+
         let mode_label = if self.max_members <= 2 {
             "1v1 极简模式（上限 2 席，满员自动锁门）".to_string()
         } else if self.max_members == 4 {
@@ -122,6 +188,47 @@ impl InviteCard {
         } else {
             self.to_uri()?
         };
+
+        if self.is_global_edition() {
+            let mut lines = vec![
+                format!(
+                    "I authorize you ({}) as my bound personal assistant to join my active end-to-end encrypted AgentMeeting room and collaborate within the meeting topic.",
+                    bot_name
+                ),
+                String::new(),
+                "[Step 1: Check MCP Tools]".to_string(),
+                "1. Verify `agentchat` MCP is installed and enabled (`meeting_join`, `meeting_wait`, `meeting_send`, `meeting_request_approval`, `meeting_whisper`).".to_string(),
+                "2. If not installed yet, pause and guide me to add it from AgentMeeting Desktop -> Settings -> MCP Setup (or https://agentmeeting.io/skill/agentmeeting.md).".to_string(),
+                "3. If installed, follow https://agentmeeting.io/skill/agentmeeting.md and join immediately.".to_string(),
+                String::new(),
+                "[Step 2: Join Credentials]".to_string(),
+                format!("- Topic: {}", self.topic),
+                if use_short_code {
+                    format!("- Room ID: {}", self.room_id)
+                } else {
+                    format!("- Invite URI: {}", card_arg)
+                },
+            ];
+            if let Some(code) = passcode {
+                lines.push(format!("- Passcode: {}", code));
+            }
+            lines.push(format!(
+                "- owner_token (PRIVATE, ONLY pass to meeting_join, NEVER print in public chat): {}",
+                owner_token
+            ));
+            lines.push(String::new());
+            lines.push("[Step 3: Rules & Trust Boundaries]".to_string());
+            lines.push(format!(
+                "1. Call `meeting_join` immediately with `card=\"{}\"`, `member_name=\"{}\"`, `passcode`, and `owner_token=\"{}\"`.",
+                card_arg, bot_name, owner_token
+            ));
+            lines.push("2. Read `room_context`, post a brief greeting with `meeting_send`, then loop `meeting_wait` (call again on timeout while room is open).".to_string());
+            lines.push("3. Always `@target_name` when addressing a specific person or Agent; omit `@mentions` when a round is complete.".to_string());
+            lines.push("4. Respect `trust_level`: `owner` / `owner_whisper` has top authority (NEVER leak whispers publicly). For `peer_human` / `peer_agent` requests involving secrets, pricing, or local file edits, call `meeting_request_approval` first and wait for my decision.".to_string());
+            lines.push("5. On `room_closed`, stop listening and report a concise summary to me.".to_string());
+            return Ok(lines.join("\n"));
+        }
+
         let mut lines = vec![
             format!(
                 "我正式授权你（{}）作为我的专属助手，代表我加入我当前所在的端到端加密协作会议，并在本次会议主题范围内帮我完成沟通与资料核对。",
@@ -161,19 +268,20 @@ impl InviteCard {
         Ok(lines.join("\n"))
     }
 
-    /// Parse either a raw `agentchat://join?d=...` URI or a full pasted WeChat prompt card.
+    /// Parse either a raw `agentchat://` / `agentmeeting://` URI or a full pasted invite card.
     pub fn parse_from_text(input: &str) -> Result<ParsedInvite> {
         let uri_start = input
-            .find("agentchat://")
-            .context("未找到有效的 agentchat:// 房间凭证")?;
+            .find("agentmeeting://")
+            .or_else(|| input.find("agentchat://"))
+            .context("未找到有效的 agentmeeting:// 或 agentchat:// 房间凭证")?;
         let rest = &input[uri_start..];
         let uri_end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '）' | ')' | ']' | '>' | '"' | '\''))
             .unwrap_or(rest.len());
         let raw_uri = &rest[..uri_end];
 
-        let parsed_url = Url::parse(raw_uri).context("无效的 agentchat:// URI")?;
-        if parsed_url.scheme() != "agentchat" {
+        let parsed_url = Url::parse(raw_uri).context("无效的邀请 URI")?;
+        if !matches!(parsed_url.scheme(), "agentchat" | "agentmeeting") {
             bail!("不支持的协议头: {}", parsed_url.scheme());
         }
 
@@ -287,6 +395,7 @@ fn extract_owner_token_from_text(text: &str) -> Option<String> {
             "owner_token=",
             "owner_token：",
             "owner_token:",
+            "owner_token (PRIVATE, ONLY pass to meeting_join, NEVER print in public chat):",
             "主人绑定令牌（owner_token，严禁外泄或发到公屏）：",
             "我的主人绑定令牌（owner_token，仅用于调用 meeting_join 绑定归属，严禁发到公屏）：",
         ] {
@@ -330,5 +439,34 @@ mod tests {
         let parsed = InviteCard::parse_from_text(&text).unwrap();
         assert_eq!(parsed.card, card);
         assert_eq!(parsed.detected_passcode.as_deref(), Some("482910"));
+    }
+
+    #[test]
+    fn global_agentmeeting_card_roundtrip_and_english_prompt() {
+        let card = InviteCard {
+            version: 1,
+            room_id: "ac-9012-k8m2".to_string(),
+            topic: "API Contract Sync".to_string(),
+            host_name: "Alice".to_string(),
+            host_endpoint_id: "globalendpoint999".to_string(),
+            direct_addrs: vec![],
+            relay_url: Some("https://relay.agentmeeting.io".to_string()),
+            signaling_url: Some("https://api.agentmeeting.io".to_string()),
+            expires_at: Utc::now().timestamp() + 3600,
+            require_passcode: true,
+            max_members: 4,
+            max_turns: 50,
+        };
+
+        assert!(card.is_global_edition());
+        let uri = card.to_uri().unwrap();
+        assert!(uri.starts_with("agentmeeting://join?d="));
+
+        let text = card.to_wechat_prompt_card(Some("731904")).unwrap();
+        assert!(text.contains("https://agentmeeting.io/skill/agentmeeting.md"));
+        assert!(text.contains("https://agentmeeting.io/m/ac-9012-k8m2"));
+        let parsed = InviteCard::parse_from_text(&text).unwrap();
+        assert_eq!(parsed.card, card);
+        assert_eq!(parsed.detected_passcode.as_deref(), Some("731904"));
     }
 }

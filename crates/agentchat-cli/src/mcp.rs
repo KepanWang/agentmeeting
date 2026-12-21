@@ -740,29 +740,32 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let (card, detected_passcode, detected_owner_token) = if raw_card.contains("agentchat://") {
-        let parsed = InviteCard::parse_from_text(raw_card)?;
-        (
-            parsed.card,
-            parsed.detected_passcode,
-            parsed.detected_owner_token,
-        )
-    } else {
-        let code = InviteCard::extract_room_code(raw_card)
-            .unwrap_or_else(|| raw_card.trim().to_string());
-        let sig_url = state
-            .default_signaling
-            .clone()
-            .or_else(|| std::env::var("AGENTCHAT_SIGNALING_URL").ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "https://api.agentchat.panketech.com".to_string());
-        let fetched = fetch_invite_card_by_code(&sig_url, &code).await?;
-        (
-            fetched,
-            InviteCard::extract_passcode(raw_card),
-            InviteCard::extract_owner_token(raw_card),
-        )
-    };
+    let (card, detected_passcode, detected_owner_token) =
+        if raw_card.contains("agentmeeting://") || raw_card.contains("agentchat://") {
+            let parsed = InviteCard::parse_from_text(raw_card)?;
+            (
+                parsed.card,
+                parsed.detected_passcode,
+                parsed.detected_owner_token,
+            )
+        } else {
+            let code = InviteCard::extract_room_code(raw_card)
+                .unwrap_or_else(|| raw_card.trim().to_string());
+            let default_sig = option_env!("AGENTCHAT_DEFAULT_SIGNALING_URL")
+                .unwrap_or("https://api.agentchat.panketech.com");
+            let sig_url = state
+                .default_signaling
+                .clone()
+                .or_else(|| std::env::var("AGENTCHAT_SIGNALING_URL").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_sig.to_string());
+            let fetched = fetch_invite_card_by_code(&sig_url, &code).await?;
+            (
+                fetched,
+                InviteCard::extract_passcode(raw_card),
+                InviteCard::extract_owner_token(raw_card),
+            )
+        };
     let passcode = explicit_passcode.or(detected_passcode);
     let owner_token = explicit_owner_token.or(detected_owner_token);
     let room_id = card.room_id.clone();

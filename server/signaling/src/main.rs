@@ -105,7 +105,25 @@ struct AppState {
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    // Compare fixed-length SHA-256 digests in constant time to avoid leaking secret length.
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    bool::from(da.as_slice().ct_eq(db.as_slice()))
+}
+
+fn copy_private_backup(src: &FsPath, dst: &FsPath) -> std::io::Result<()> {
+    let bytes = std::fs::read(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(dst)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 fn load_json_store_or_init<T>(path: &FsPath, label: &str) -> Result<T>
@@ -116,17 +134,23 @@ where
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => Ok(parsed),
             Err(e) => {
-                let ts = Utc::now().timestamp();
-                let backup = PathBuf::from(format!("{}.corrupt.{ts}", path.display()));
-                if let Err(copy_err) = std::fs::copy(path, &backup) {
-                    warn!(
-                        "failed to back up corrupted {label} store {} to {}: {copy_err}",
-                        path.display(),
-                        backup.display()
-                    );
+                let backup = PathBuf::from(format!("{}.corrupt", path.display()));
+                if !backup.exists() {
+                    if let Err(copy_err) = copy_private_backup(path, &backup) {
+                        warn!(
+                            "failed to back up corrupted {label} store {} to {}: {copy_err}",
+                            path.display(),
+                            backup.display()
+                        );
+                    } else {
+                        error!(
+                            "corrupted {label} store backed up to {} — refusing startup to prevent data loss",
+                            backup.display()
+                        );
+                    }
                 } else {
                     error!(
-                        "corrupted {label} store backed up to {} — refusing startup to prevent data loss",
+                        "corrupted {label} store (existing backup kept at {}) — refusing startup to prevent data loss",
                         backup.display()
                     );
                 }
@@ -142,11 +166,13 @@ where
 }
 
 fn write_json_atomic(path: &FsPath, json: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create parent dir {}", parent.display()))?;
-        }
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => FsPath::new("."),
+    };
+    if parent_dir != FsPath::new(".") {
+        std::fs::create_dir_all(parent_dir)
+            .with_context(|| format!("create parent dir {}", parent_dir.display()))?;
     }
     let tmp = PathBuf::from(format!(
         "{}.tmp.{}.{}",
@@ -155,7 +181,14 @@ fn write_json_atomic(path: &FsPath, json: &str) -> Result<()> {
         Uuid::new_v4().simple()
     ));
     let write_res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
         Ok(())
@@ -168,12 +201,9 @@ fn write_json_atomic(path: &FsPath, json: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(parent_dir).and_then(|dir| dir.sync_all()) {
+        warn!("failed to fsync parent dir {}: {e}", parent_dir.display());
     }
     Ok(())
 }
@@ -199,10 +229,13 @@ impl AppState {
     }
 
     async fn persist_auth(&self) {
-        let _write_guard = self.auth_write_lock.lock().await;
+        // Move OwnedMutexGuard into spawn_blocking so async request cancellation
+        // cannot release the lock while a stale snapshot is still writing/renaming.
+        let write_guard = Arc::clone(&self.auth_write_lock).lock_owned().await;
         let snapshot = self.auth.read().await.clone();
         let path = self.auth_file.clone();
         match tokio::task::spawn_blocking(move || -> Result<()> {
+            let _guard = write_guard;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_json_atomic(&path, &json)
         })
@@ -215,10 +248,11 @@ impl AppState {
     }
 
     async fn persist_analytics(&self) {
-        let _write_guard = self.analytics_write_lock.lock().await;
+        let write_guard = Arc::clone(&self.analytics_write_lock).lock_owned().await;
         let snapshot = self.analytics.read().await.clone();
         let path = self.analytics_file.clone();
         match tokio::task::spawn_blocking(move || -> Result<()> {
+            let _guard = write_guard;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_json_atomic(&path, &json)
         })
@@ -1012,6 +1046,20 @@ fn escape_html(input: &str) -> String {
 mod tests {
     use super::*;
 
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn constant_time_str_eq_checks_exact_equality() {
         assert!(constant_time_str_eq("secret-token-123", "secret-token-123"));
@@ -1021,47 +1069,134 @@ mod tests {
     }
 
     #[test]
-    fn load_json_store_defaults_when_missing_and_fails_fast_when_corrupt() {
-        let dir = std::env::temp_dir().join(format!("am-sig-test-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn load_json_store_defaults_when_missing_roundtrips_valid_and_fails_fast_when_corrupt() {
+        let tmp = TempDirGuard::new("am-sig-test");
 
-        let missing = dir.join("missing.json");
+        // 1. Missing file initializes default empty store
+        let missing = tmp.0.join("missing.json");
         let empty: AuthStore = load_json_store_or_init(&missing, "auth").unwrap();
         assert!(empty.users_by_email.is_empty());
 
-        let corrupt = dir.join("auth_store.json");
-        std::fs::write(&corrupt, "{ invalid json !!!").unwrap();
+        // 2. Populated valid store round-trips faithfully
+        let valid = tmp.0.join("valid.json");
+        let mut store = AuthStore::default();
+        store.users_by_email.insert(
+            "alice@example.com".to_string(),
+            StoredUser {
+                id: "u_1".to_string(),
+                email: "alice@example.com".to_string(),
+                display_name: "Alice".to_string(),
+                salt: "s1".to_string(),
+                password_hash: "h1".to_string(),
+                tier: "free".to_string(),
+                created_at: 1_700_000_000,
+            },
+        );
+        write_json_atomic(&valid, &serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        let reloaded: AuthStore = load_json_store_or_init(&valid, "auth").unwrap();
+        assert_eq!(reloaded.users_by_email.len(), 1);
+        assert_eq!(reloaded.users_by_email["alice@example.com"].display_name, "Alice");
+
+        // 3. Corrupt JSON fails fast, keeps original intact, and backs up exact bytes with 0600 mode
+        let corrupt = tmp.0.join("auth_store.json");
+        let bad_payload = "{ invalid json !!!";
+        std::fs::write(&corrupt, bad_payload).unwrap();
         let err = load_json_store_or_init::<AuthStore>(&corrupt, "auth");
         assert!(err.is_err(), "corrupt JSON store must fail fast instead of wiping users");
+        assert_eq!(std::fs::read_to_string(&corrupt).unwrap(), bad_payload);
 
-        let backups: Vec<_> = std::fs::read_dir(&dir)
+        let backup = PathBuf::from(format!("{}.corrupt", corrupt.display()));
+        assert!(backup.exists(), "corrupt backup file must be created");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), bad_payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "corrupt backup must be 0600");
+        }
+
+        // Repeated restart loop does not create unbounded backup copies
+        let _ = load_json_store_or_init::<AuthStore>(&corrupt, "auth");
+        let corrupt_files: Vec<_> = std::fs::read_dir(&tmp.0)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt"))
             .collect();
-        assert_eq!(backups.len(), 1, "corrupt JSON store must be backed up");
+        assert_eq!(corrupt_files.len(), 1);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // 4. Non-NotFound I/O error (directory path) fails fast
+        let dir_as_file = tmp.0.join("subdir");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        assert!(load_json_store_or_init::<AuthStore>(&dir_as_file, "auth").is_err());
     }
 
     #[test]
-    fn write_json_atomic_replaces_store_cleanly() {
-        let dir = std::env::temp_dir().join(format!("am-sig-atomic-{}", Uuid::new_v4().simple()));
-        let target = dir.join("auth_store.json");
+    fn write_json_atomic_overwrites_with_0600_mode_and_cleans_tmp_on_error() {
+        let tmp = TempDirGuard::new("am-sig-atomic");
+        let target = tmp.0.join("auth_store.json");
 
-        write_json_atomic(&target, r#"{"users_by_email":{},"sessions_by_token":{}}"#).unwrap();
-        let loaded: AuthStore = load_json_store_or_init(&target, "auth").unwrap();
-        assert!(loaded.users_by_email.is_empty());
+        // Initial write
+        write_json_atomic(&target, r#"{"users_by_email":{},"sessions_by_token":{"t1":"a@b.com"}}"#).unwrap();
+        let loaded1: AuthStore = load_json_store_or_init(&target, "auth").unwrap();
+        assert_eq!(loaded1.sessions_by_token.get("t1").map(String::as_str), Some("a@b.com"));
 
-        // Ensure no leftover .tmp.* files remain in directory
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        // Overwrite existing file
+        write_json_atomic(&target, r#"{"users_by_email":{},"sessions_by_token":{"t2":"c@d.com"}}"#).unwrap();
+        let loaded2: AuthStore = load_json_store_or_init(&target, "auth").unwrap();
+        assert!(loaded2.sessions_by_token.get("t1").is_none());
+        assert_eq!(loaded2.sessions_by_token.get("t2").map(String::as_str), Some("c@d.com"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "auth store must keep 0600 permissions");
+        }
+
+        // Attempting to overwrite a directory triggers rename error and cleans up temp file
+        let bad_target = tmp.0.join("as_dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        assert!(write_json_atomic(&bad_target, "{}").is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp.0)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
-        assert!(leftovers.is_empty());
+        assert!(leftovers.is_empty(), "no leftover .tmp.* files should remain");
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn persist_auth_holds_owned_lock_across_cancellation_and_writes_latest_state() {
+        let tmp = TempDirGuard::new("am-sig-cancel");
+        let auth_file = tmp.0.join("auth_store.json");
+        let analytics_file = tmp.0.join("analytics_store.json");
+        let state = AppState::load(auth_file.clone(), analytics_file, None).unwrap();
+
+        {
+            let mut g = state.auth.write().await;
+            g.sessions_by_token.insert("first".into(), "a@example.com".into());
+        }
+        // Start first persist and immediately cancel its awaiting future, then persist newer state.
+        {
+            let fut = state.persist_auth();
+            tokio::pin!(fut);
+            let _ = futures_poll_once(&mut fut);
+        }
+        {
+            let mut g = state.auth.write().await;
+            g.sessions_by_token.insert("second".into(), "b@example.com".into());
+        }
+        state.persist_auth().await;
+
+        let reloaded: AuthStore = load_json_store_or_init(&auth_file, "auth").unwrap();
+        assert_eq!(reloaded.sessions_by_token.get("second").map(String::as_str), Some("b@example.com"));
+    }
+
+    fn futures_poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        std::pin::Pin::new(fut).poll(&mut cx)
     }
 
     #[tokio::test]
@@ -1071,7 +1206,11 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(val["ok"], serde_json::json!(true));
+        assert_eq!(val["stores_messages"], serde_json::json!(false));
+        assert_eq!(val["stores_passcodes"], serde_json::json!(false));
         assert!(val.get("active_rooms").is_none());
         assert!(val.get("registered_users").is_none());
+        assert!(val.get("anonymous_ttl_mins").is_none());
+        assert!(val.get("free_user_ttl_mins").is_none());
     }
 }

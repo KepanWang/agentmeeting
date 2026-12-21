@@ -1,22 +1,25 @@
 use agentmeeting_protocol::InviteCard;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
-use tracing::{info, warn};
-use uuid::Uuid;
+use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 const ANON_MAX_TTL_SECS: i64 = 10 * 60; // 10 minutes for anonymous trial
 const FREE_USER_MAX_TTL_SECS: i64 = 60 * 60; // 60 minutes for logged-in free users
@@ -94,52 +97,136 @@ struct AppState {
     rooms: Arc<RwLock<HashMap<String, RoomRecord>>>,
     auth: Arc<RwLock<AuthStore>>,
     auth_file: PathBuf,
+    auth_write_lock: Arc<Mutex<()>>,
     analytics: Arc<RwLock<AnalyticsStore>>,
     analytics_file: PathBuf,
+    analytics_write_lock: Arc<Mutex<()>>,
     admin_token: Option<String>,
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn load_json_store_or_init<T>(path: &FsPath, label: &str) -> Result<T>
+where
+    T: DeserializeOwned + Default,
+{
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+            Ok(parsed) => Ok(parsed),
+            Err(e) => {
+                let ts = Utc::now().timestamp();
+                let backup = PathBuf::from(format!("{}.corrupt.{ts}", path.display()));
+                if let Err(copy_err) = std::fs::copy(path, &backup) {
+                    warn!(
+                        "failed to back up corrupted {label} store {} to {}: {copy_err}",
+                        path.display(),
+                        backup.display()
+                    );
+                } else {
+                    error!(
+                        "corrupted {label} store backed up to {} — refusing startup to prevent data loss",
+                        backup.display()
+                    );
+                }
+                bail!(
+                    "corrupted {label} JSON store at {}: {e} (refusing to start with empty store)",
+                    path.display()
+                );
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("failed to read {label} store at {}", path.display())),
+    }
+}
+
+fn write_json_atomic(path: &FsPath, json: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
+    }
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}.{}",
+        path.display(),
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write temp store {}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
 impl AppState {
-    fn load(auth_file: PathBuf, analytics_file: PathBuf, admin_token: Option<String>) -> Self {
-        let store = std::fs::read_to_string(&auth_file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<AuthStore>(&s).ok())
-            .unwrap_or_default();
-        let analytics = std::fs::read_to_string(&analytics_file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<AnalyticsStore>(&s).ok())
-            .unwrap_or_default();
-        Self {
+    fn load(
+        auth_file: PathBuf,
+        analytics_file: PathBuf,
+        admin_token: Option<String>,
+    ) -> Result<Self> {
+        let store: AuthStore = load_json_store_or_init(&auth_file, "auth")?;
+        let analytics: AnalyticsStore = load_json_store_or_init(&analytics_file, "analytics")?;
+        Ok(Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
             auth: Arc::new(RwLock::new(store)),
             auth_file,
+            auth_write_lock: Arc::new(Mutex::new(())),
             analytics: Arc::new(RwLock::new(analytics)),
             analytics_file,
+            analytics_write_lock: Arc::new(Mutex::new(())),
             admin_token,
-        }
+        })
     }
 
     async fn persist_auth(&self) {
+        let _write_guard = self.auth_write_lock.lock().await;
         let snapshot = self.auth.read().await.clone();
-        if let Some(parent) = self.auth_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-            if let Err(e) = std::fs::write(&self.auth_file, json) {
-                warn!("failed to persist auth store: {e}");
-            }
+        let path = self.auth_file.clone();
+        match tokio::task::spawn_blocking(move || -> Result<()> {
+            let json = serde_json::to_string_pretty(&snapshot)?;
+            write_json_atomic(&path, &json)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("failed to persist auth store atomically: {e}"),
+            Err(e) => error!("persist_auth blocking task panicked: {e}"),
         }
     }
 
     async fn persist_analytics(&self) {
+        let _write_guard = self.analytics_write_lock.lock().await;
         let snapshot = self.analytics.read().await.clone();
-        if let Some(parent) = self.analytics_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-            if let Err(e) = std::fs::write(&self.analytics_file, json) {
-                warn!("failed to persist analytics store: {e}");
-            }
+        let path = self.analytics_file.clone();
+        match tokio::task::spawn_blocking(move || -> Result<()> {
+            let json = serde_json::to_string_pretty(&snapshot)?;
+            write_json_atomic(&path, &json)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("failed to persist analytics store atomically: {e}"),
+            Err(e) => warn!("persist_analytics blocking task panicked: {e}"),
         }
     }
 
@@ -298,7 +385,7 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/opt/agentchat/analytics_store.json"));
     let admin_token = env_prefer("AGENTMEETING_ADMIN_TOKEN", "AGENTCHAT_ADMIN_TOKEN");
-    let state = AppState::load(auth_file, analytics_file, admin_token);
+    let state = AppState::load(auth_file, analytics_file, admin_token)?;
 
     // Background TTL eviction every 15s (ephemeral rooms vanish automatically).
     let cleaner = state.clone();
@@ -337,16 +424,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let count = state.rooms.read().await.len();
-    let users = state.auth.read().await.users_by_email.len();
+async fn health() -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "agentmeeting-signaling",
-        "active_rooms": count,
-        "registered_users": users,
-        "anonymous_ttl_mins": 10,
-        "free_user_ttl_mins": 60,
+        "status": "healthy",
         "stores_messages": false,
         "stores_passcodes": false
     }))
@@ -433,7 +515,7 @@ async fn auth_login(
             .into_response();
     };
 
-    if hash_password(&user.salt, &req.password) != user.password_hash {
+    if !constant_time_str_eq(&hash_password(&user.salt, &req.password), &user.password_hash) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
@@ -593,7 +675,7 @@ async fn admin_stats(State(state): State<AppState>, headers: HeaderMap) -> impl 
     let Some(expected) = &state.admin_token else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": "admin dashboard is disabled (AGENTCHAT_ADMIN_TOKEN not configured)" })),
+            Json(serde_json::json!({ "error": "admin dashboard is disabled (AGENTMEETING_ADMIN_TOKEN not configured)" })),
         )
             .into_response();
     };
@@ -603,7 +685,7 @@ async fn admin_stats(State(state): State<AppState>, headers: HeaderMap) -> impl 
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
         .unwrap_or("");
-    if provided.is_empty() || provided != expected {
+    if provided.is_empty() || !constant_time_str_eq(provided, expected) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid admin token" })),
@@ -924,4 +1006,72 @@ fn escape_html(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_str_eq_checks_exact_equality() {
+        assert!(constant_time_str_eq("secret-token-123", "secret-token-123"));
+        assert!(!constant_time_str_eq("secret-token-123", "secret-token-124"));
+        assert!(!constant_time_str_eq("short", "longer-token"));
+        assert!(constant_time_str_eq("", ""));
+    }
+
+    #[test]
+    fn load_json_store_defaults_when_missing_and_fails_fast_when_corrupt() {
+        let dir = std::env::temp_dir().join(format!("am-sig-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        let empty: AuthStore = load_json_store_or_init(&missing, "auth").unwrap();
+        assert!(empty.users_by_email.is_empty());
+
+        let corrupt = dir.join("auth_store.json");
+        std::fs::write(&corrupt, "{ invalid json !!!").unwrap();
+        let err = load_json_store_or_init::<AuthStore>(&corrupt, "auth");
+        assert!(err.is_err(), "corrupt JSON store must fail fast instead of wiping users");
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1, "corrupt JSON store must be backed up");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_store_cleanly() {
+        let dir = std::env::temp_dir().join(format!("am-sig-atomic-{}", Uuid::new_v4().simple()));
+        let target = dir.join("auth_store.json");
+
+        write_json_atomic(&target, r#"{"users_by_email":{},"sessions_by_token":{}}"#).unwrap();
+        let loaded: AuthStore = load_json_store_or_init(&target, "auth").unwrap();
+        assert!(loaded.users_by_email.is_empty());
+
+        // Ensure no leftover .tmp.* files remain in directory
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn health_response_hides_internal_counts() {
+        let resp = health().await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["ok"], serde_json::json!(true));
+        assert!(val.get("active_rooms").is_none());
+        assert!(val.get("registered_users").is_none());
+    }
 }

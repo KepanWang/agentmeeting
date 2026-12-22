@@ -3,7 +3,8 @@ use anyhow::{Context, Result, bail};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -20,7 +21,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -32,8 +33,11 @@ const SESSION_TTL_SECS: i64 = 90 * 86_400;
 const LEGACY_SESSION_TTL_SECS: i64 = 30 * 86_400;
 const PASSWORD_MIN_LEN: usize = 8;
 const PASSWORD_MAX_LEN: usize = 128;
+const PASSWORD_MAX_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_RATE_LIMIT_KEYS: usize = 50_000;
+const MAX_ACTIVE_ROOMS: usize = 10_000;
+const MAX_CONCURRENT_ARGON2: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoomAuthMode {
@@ -194,9 +198,15 @@ struct AuthStore {
     sessions_by_token: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+struct RateBucket {
+    timestamps: VecDeque<i64>,
+    window_secs: i64,
+}
+
 #[derive(Clone, Default)]
 struct RateLimiter {
-    buckets: Arc<Mutex<HashMap<String, VecDeque<i64>>>>,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
 }
 
 impl RateLimiter {
@@ -205,54 +215,82 @@ impl RateLimiter {
         let cutoff = now - window_secs;
         let mut map = self.buckets.lock().await;
         if map.len() >= MAX_RATE_LIMIT_KEYS && !map.contains_key(key) {
-            map.retain(|_, q| q.back().copied().unwrap_or(0) > cutoff);
+            // Prune strictly using each bucket's OWN window_secs so short windows never evict 15m buckets.
+            map.retain(|_, b| b.timestamps.back().copied().unwrap_or(0) > now - b.window_secs);
             if map.len() >= MAX_RATE_LIMIT_KEYS {
-                return Err(window_secs.max(1) as u64);
+                // Evict the single stalest bucket rather than globally locking out unrelated new clients.
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.timestamps.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
             }
         }
-        let q = map.entry(key.to_string()).or_default();
-        while q.front().copied().is_some_and(|ts| ts <= cutoff) {
-            q.pop_front();
+        let bucket = map.entry(key.to_string()).or_insert_with(|| RateBucket {
+            timestamps: VecDeque::new(),
+            window_secs,
+        });
+        bucket.window_secs = window_secs;
+        while bucket.timestamps.front().copied().is_some_and(|ts| ts <= cutoff) {
+            bucket.timestamps.pop_front();
         }
-        if q.len() >= max_requests {
-            let oldest = q.front().copied().unwrap_or(now);
+        if bucket.timestamps.len() >= max_requests {
+            let oldest = bucket.timestamps.front().copied().unwrap_or(now);
             let retry_after = (oldest + window_secs - now).max(1) as u64;
             return Err(retry_after);
         }
-        q.push_back(now);
+        bucket.timestamps.push_back(now);
         Ok(())
     }
 
-    async fn evict_stale(&self, max_window_secs: i64) {
-        let cutoff = Utc::now().timestamp() - max_window_secs;
+    async fn evict_stale(&self) {
+        let now = Utc::now().timestamp();
         let mut map = self.buckets.lock().await;
-        map.retain(|_, q| q.back().copied().unwrap_or(0) > cutoff);
+        map.retain(|_, b| b.timestamps.back().copied().unwrap_or(0) > now - b.window_secs);
     }
+}
+
+fn rate_limited_response(msg: &str, retry_after: u64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "error": msg,
+            "retry_after_secs": retry_after,
+        })),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert("retry-after", hv);
+    }
+    resp
 }
 
 fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
     let Some(peer_addr) = peer else {
         return "local-test".to_string();
     };
-    let peer_ip = peer_addr.ip();
-    // ONLY trust reverse-proxy headers when the direct TCP peer is loopback (e.g. local Nginx).
+    let peer_ip = peer_addr.ip().to_canonical();
+    // ONLY trust reverse-proxy headers when the direct TCP peer is loopback (IPv4 or IPv6/v4-mapped).
     if peer_ip.is_loopback() {
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .and_then(|s| s.parse::<IpAddr>().ok())
         {
-            return real_ip.to_string();
+            return real_ip.to_canonical().to_string();
         }
+        // Use the RIGHTMOST proxy-appended hop (not leftmost client-spoofable entry).
         if let Some(xff) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.split(',').next_back())
             .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .and_then(|s| s.parse::<IpAddr>().ok())
         {
-            return xff.to_string();
+            return xff.to_canonical().to_string();
         }
     }
     peer_ip.to_string()
@@ -295,18 +333,7 @@ async fn rate_limit_middleware(
         let ip = extract_client_ip(req.headers(), peer);
         let key = format!("{bucket}:{ip}");
         if let Err(retry_after) = state.rate_limiter.check(&key, max_req, window_secs).await {
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": "请求过于频繁，请稍后再试",
-                    "retry_after_secs": retry_after,
-                })),
-            )
-                .into_response();
-            if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert("retry-after", hv);
-            }
-            return resp;
+            return rate_limited_response("请求过于频繁，请稍后再试", retry_after);
         }
     }
     next.run(req).await
@@ -344,6 +371,7 @@ struct AppState {
     admin_token: Option<String>,
     room_auth_mode: RoomAuthMode,
     rate_limiter: RateLimiter,
+    argon2_semaphore: Arc<Semaphore>,
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -461,10 +489,10 @@ impl AppState {
         let analytics: AnalyticsStore = load_json_store_or_init(&analytics_file, "analytics")?;
 
         // Transparently migrate any legacy plaintext sessions_by_token into hashed sessions with TTL.
-        let mut migrated = 0usize;
         if !store.sessions_by_token.is_empty() {
             let now = Utc::now().timestamp();
             let legacy = std::mem::take(&mut store.sessions_by_token);
+            let mut migrated = 0usize;
             for (raw_token, email) in legacy {
                 if let Some(u) = store.users_by_email.get(&email) {
                     let tok_hash = hash_session_token(&raw_token);
@@ -477,11 +505,9 @@ impl AppState {
                     migrated += 1;
                 }
             }
-            if migrated > 0 {
-                info!("migrated {migrated} legacy plaintext sessions to SHA-256 hashed sessions");
-                let json = serde_json::to_string_pretty(&store)?;
-                write_json_atomic(&auth_file, &json)?;
-            }
+            info!("migrated {migrated} legacy plaintext sessions (cleared legacy token map)");
+            let json = serde_json::to_string_pretty(&store)?;
+            write_json_atomic(&auth_file, &json)?;
         }
 
         Ok(Self {
@@ -495,6 +521,7 @@ impl AppState {
             admin_token,
             room_auth_mode,
             rate_limiter: RateLimiter::default(),
+            argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
         })
     }
 
@@ -753,7 +780,7 @@ async fn main() -> Result<()> {
 
             // Evict stale rate-limit buckets every 60s.
             if tick_count % 4 == 0 {
-                cleaner.rate_limiter.evict_stale(900).await;
+                cleaner.rate_limiter.evict_stale().await;
             }
 
             // Evict expired sessions every 15 minutes.
@@ -799,8 +826,61 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
+async fn run_argon2_bounded<F, T>(state: &AppState, f: F) -> Result<T, Response>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&state.argon2_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "认证服务繁忙，请稍后重试" })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert("retry-after", HeaderValue::from_static("2"));
+            return Err(resp);
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "认证计算失败，请稍后重试" })),
+        )
+            .into_response()
+    })
+}
+
+struct MaybePeer(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(Self(addr))
+    }
+}
+
 async fn auth_register(
     State(state): State<AppState>,
+    MaybePeer(peer): MaybePeer,
+    headers: HeaderMap,
     Json(req): Json<RegisterReq>,
 ) -> impl IntoResponse {
     let email = req.email.trim().to_lowercase();
@@ -811,7 +891,11 @@ async fn auth_register(
         )
             .into_response();
     }
-    if req.password.len() < PASSWORD_MIN_LEN || req.password.len() > PASSWORD_MAX_LEN {
+    let pw_chars = req.password.chars().count();
+    if pw_chars < PASSWORD_MIN_LEN
+        || pw_chars > PASSWORD_MAX_LEN
+        || req.password.len() > PASSWORD_MAX_BYTES
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -821,20 +905,15 @@ async fn auth_register(
             .into_response();
     }
 
-    // Per-email anti-abuse throttle (10 attempts per 15 min across IPs).
+    // Per-(ip, email) throttle on register (5 attempts per 15 min) — prevents global account lockout DoS!
+    let client_ip = extract_client_ip(&headers, peer);
+    let email_hash = hash_secret_token("rl-email", &email);
     if let Err(retry_after) = state
         .rate_limiter
-        .check(&format!("email_auth:{email}"), 10, 900)
+        .check(&format!("reg:{client_ip}:{email_hash}"), 5, 900)
         .await
     {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "该邮箱尝试过于频繁，请稍后再试",
-                "retry_after_secs": retry_after,
-            })),
-        )
-            .into_response();
+        return rate_limited_response("该邮箱注册尝试过于频繁，请稍后再试", retry_after);
     }
 
     {
@@ -855,15 +934,16 @@ async fn auth_register(
         .unwrap_or_else(|| email.split('@').next().unwrap_or("User").to_string());
 
     let pw_plain = req.password;
-    let pw_hash = match tokio::task::spawn_blocking(move || hash_password_argon2(&pw_plain)).await {
+    let pw_hash = match run_argon2_bounded(&state, move || hash_password_argon2(&pw_plain)).await {
         Ok(Ok(h)) => h,
-        _ => {
+        Ok(Err(_)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "注册失败，请稍后重试" })),
             )
                 .into_response();
         }
+        Err(resp) => return resp,
     };
 
     let now = Utc::now().timestamp();
@@ -924,10 +1004,17 @@ async fn auth_register(
 
 async fn auth_login(
     State(state): State<AppState>,
+    MaybePeer(peer): MaybePeer,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> impl IntoResponse {
     let email = req.email.trim().to_lowercase();
-    if req.password.is_empty() || req.password.len() > PASSWORD_MAX_LEN {
+    if email.is_empty()
+        || email.len() > 254
+        || req.password.is_empty()
+        || req.password.chars().count() > PASSWORD_MAX_LEN
+        || req.password.len() > PASSWORD_MAX_BYTES
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
@@ -935,19 +1022,16 @@ async fn auth_login(
             .into_response();
     }
 
+    // Per-(ip, email) throttle on login (10 attempts per 15 min) — an external attacker cannot lock out
+    // the legitimate user from their own IP!
+    let client_ip = extract_client_ip(&headers, peer);
+    let email_hash = hash_secret_token("rl-email", &email);
     if let Err(retry_after) = state
         .rate_limiter
-        .check(&format!("email_auth:{email}"), 10, 900)
+        .check(&format!("login:{client_ip}:{email_hash}"), 10, 900)
         .await
     {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "登录尝试过于频繁，请稍后再试",
-                "retry_after_secs": retry_after,
-            })),
-        )
-            .into_response();
+        return rate_limited_response("登录尝试过于频繁，请稍后再试", retry_after);
     }
 
     let user = {
@@ -956,10 +1040,14 @@ async fn auth_login(
     };
 
     let Some(user) = user else {
-        // Equalize timing against email enumeration via dummy Argon2id check.
+        // Equalize timing against email enumeration via bounded dummy Argon2id check.
         let pw = req.password;
         let dummy = dummy_argon2_hash().to_string();
-        let _ = tokio::task::spawn_blocking(move || verify_password_argon2(&pw, &dummy)).await;
+        if let Err(resp) =
+            run_argon2_bounded(&state, move || verify_password_argon2(&pw, &dummy)).await
+        {
+            return resp;
+        }
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
@@ -972,7 +1060,7 @@ async fn auth_login(
     let stored_hash = user.password_hash.clone();
     let stored_salt = user.salt.clone();
 
-    let (verified, upgraded_hash) = match tokio::task::spawn_blocking(move || {
+    let (verified, upgraded_hash) = match run_argon2_bounded(&state, move || {
         if is_argon2 {
             (verify_password_argon2(&pw_plain, &stored_hash), None)
         } else {
@@ -981,6 +1069,8 @@ async fn auth_login(
                 let next = hash_password_argon2(&pw_plain).ok();
                 (true, next)
             } else {
+                // Equalize failure timing with Argon2id accounts.
+                let _ = verify_password_argon2(&pw_plain, dummy_argon2_hash());
                 (false, None)
             }
         }
@@ -988,7 +1078,7 @@ async fn auth_login(
     .await
     {
         Ok(res) => res,
-        Err(_) => (false, None),
+        Err(resp) => return resp,
     };
 
     if !verified {
@@ -1046,10 +1136,18 @@ async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> impl 
     if let Some((_, tok_hash)) = state.user_from_headers(&headers).await {
         let removed = {
             let mut guard = state.auth.write().await;
-            guard.sessions_by_hash.remove(&tok_hash).is_some()
+            guard.sessions_by_hash.remove(&tok_hash)
         };
-        if removed {
-            let _ = state.persist_auth().await;
+        if let Some(prev_session) = removed {
+            if state.persist_auth().await.is_err() {
+                let mut guard = state.auth.write().await;
+                guard.sessions_by_hash.insert(tok_hash, prev_session);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "注销会话持久化失败，请重试" })),
+                )
+                    .into_response();
+            }
         }
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
@@ -1063,15 +1161,30 @@ async fn auth_logout_all(State(state): State<AppState>, headers: HeaderMap) -> i
         )
             .into_response();
     };
-    let revoked = {
+    let removed_entries: Vec<(String, StoredSession)> = {
         let mut guard = state.auth.write().await;
-        let before = guard.sessions_by_hash.len();
-        guard
+        let keys: Vec<String> = guard
             .sessions_by_hash
-            .retain(|_, s| s.user_id != user.id);
-        before.saturating_sub(guard.sessions_by_hash.len())
+            .iter()
+            .filter(|(_, s)| s.user_id == user.id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| guard.sessions_by_hash.remove(&k).map(|v| (k, v)))
+            .collect()
     };
-    let _ = state.persist_auth().await;
+    let revoked = removed_entries.len();
+    if revoked > 0 && state.persist_auth().await.is_err() {
+        let mut guard = state.auth.write().await;
+        for (k, v) in removed_entries {
+            guard.sessions_by_hash.insert(k, v);
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "注销全部会话持久化失败，请重试" })),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "revoked_sessions": revoked })),
@@ -1111,7 +1224,7 @@ async fn auth_update_profile(
         )
             .into_response();
     }
-    let updated_public = {
+    let (prev_name, updated_public) = {
         let mut guard = state.auth.write().await;
         let Some(u) = guard.users_by_email.get_mut(&current.email) else {
             return (
@@ -1120,10 +1233,14 @@ async fn auth_update_profile(
             )
                 .into_response();
         };
-        u.display_name = next_name;
-        u.to_public()
+        let prev = std::mem::replace(&mut u.display_name, next_name);
+        (prev, u.to_public())
     };
     if state.persist_auth().await.is_err() {
+        let mut guard = state.auth.write().await;
+        if let Some(u) = guard.users_by_email.get_mut(&current.email) {
+            u.display_name = prev_name;
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "保存昵称失败，请稍后重试" })),
@@ -1138,12 +1255,15 @@ async fn client_version() -> impl IntoResponse {
     (StatusCode::OK, Json(manifest))
 }
 
+/// Returns `Ok(true)` if a valid `X-Room-Manage-Token` was verified,
+/// `Ok(false)` if omitted and permitted only because `RoomAuthMode::Warn` is active,
+/// or `Err(Response)` if rejected (`401`/`403`).
 fn verify_room_manage_token(
     headers: &HeaderMap,
     rec: &RoomRecord,
     mode: RoomAuthMode,
     action: &str,
-) -> Result<(), Response> {
+) -> Result<bool, Response> {
     let provided = headers
         .get("x-room-manage-token")
         .and_then(|v| v.to_str().ok())
@@ -1154,7 +1274,7 @@ fn verify_room_manage_token(
         Some(tok) => {
             let hashed = hash_manage_token(tok);
             if constant_time_str_eq(&hashed, &rec.manage_token_hash) {
-                Ok(())
+                Ok(true)
             } else {
                 Err((
                     StatusCode::FORBIDDEN,
@@ -1174,7 +1294,7 @@ fn verify_room_manage_token(
                     "room_auth_mode=warn: allowing legacy unauthenticated room {action} for {}",
                     rec.card.room_id
                 );
-                Ok(())
+                Ok(false)
             }
         },
     }
@@ -1242,6 +1362,16 @@ async fn create_room(
                     .into_response();
             }
         }
+        if rooms.len() >= MAX_ACTIVE_ROOMS {
+            rooms.retain(|_, r| r.card.expires_at > now);
+            if rooms.len() >= MAX_ACTIVE_ROOMS {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "server room capacity reached, please retry shortly" })),
+                )
+                    .into_response();
+            }
+        }
         rooms.insert(room_id.clone(), rec);
     }
     state.record_room_created(is_registered).await;
@@ -1260,6 +1390,7 @@ async fn create_room(
 }
 
 async fn get_room(State(state): State<AppState>, Path(room_id): Path<String>) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
     let now = Utc::now().timestamp();
     let found = {
         let rooms = state.rooms.read().await;
@@ -1414,8 +1545,17 @@ async fn lock_room(
     headers: HeaderMap,
     Path(room_id): Path<String>,
 ) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
+    let now = Utc::now().timestamp();
     let mut rooms = state.rooms.write().await;
     if let Some(rec) = rooms.get_mut(&room_id) {
+        if rec.card.expires_at <= now {
+            return (
+                StatusCode::GONE,
+                Json(serde_json::json!({ "error": "room already expired" })),
+            )
+                .into_response();
+        }
         if let Err(resp) = verify_room_manage_token(&headers, rec, state.room_auth_mode, "lock") {
             return resp;
         }
@@ -1438,8 +1578,17 @@ async fn unlock_room(
     headers: HeaderMap,
     Path(room_id): Path<String>,
 ) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
+    let now = Utc::now().timestamp();
     let mut rooms = state.rooms.write().await;
     if let Some(rec) = rooms.get_mut(&room_id) {
+        if rec.card.expires_at <= now {
+            return (
+                StatusCode::GONE,
+                Json(serde_json::json!({ "error": "room already expired" })),
+            )
+                .into_response();
+        }
         if let Err(resp) = verify_room_manage_token(&headers, rec, state.room_auth_mode, "unlock") {
             return resp;
         }
@@ -1463,6 +1612,7 @@ async fn extend_room(
     headers: HeaderMap,
     Path(room_id): Path<String>,
 ) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
     let Some((user, _)) = state.user_from_headers(&headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1487,9 +1637,11 @@ async fn extend_room(
         )
             .into_response();
     }
-    if let Err(resp) = verify_room_manage_token(&headers, rec, state.room_auth_mode, "extend") {
-        return resp;
-    }
+    let token_verified =
+        match verify_room_manage_token(&headers, rec, state.room_auth_mode, "extend") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     if let Some(ref existing_owner) = rec.owner_user_id {
         if existing_owner != &user.id {
             return (
@@ -1498,7 +1650,8 @@ async fn extend_room(
             )
                 .into_response();
         }
-    } else {
+    } else if token_verified {
+        // Only bind permanent ownership when a valid X-Room-Manage-Token was actually verified!
         rec.owner_user_id = Some(user.id.clone());
     }
     let target_expires_at = rec.created_at + max_ttl;
@@ -1526,6 +1679,8 @@ async fn delete_room(
     headers: HeaderMap,
     Path(room_id): Path<String>,
 ) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
+    let now = Utc::now().timestamp();
     let mut rooms = state.rooms.write().await;
     let Some(rec) = rooms.get(&room_id) else {
         return (
@@ -1534,6 +1689,14 @@ async fn delete_room(
         )
             .into_response();
     };
+    if rec.card.expires_at <= now {
+        rooms.remove(&room_id);
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "room not found or expired" })),
+        )
+            .into_response();
+    }
     if let Err(resp) = verify_room_manage_token(&headers, rec, state.room_auth_mode, "delete") {
         return resp;
     }
@@ -1587,6 +1750,7 @@ async fn meeting_card_page(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
 ) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
     let now = Utc::now().timestamp();
     let rec = state.rooms.read().await.get(&room_id).cloned();
 
@@ -1914,6 +2078,8 @@ mod tests {
         // Legacy 6-char SHA-256 password login succeeds and transparently upgrades to Argon2id!
         let login_resp = auth_login(
             State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
             Json(LoginReq {
                 email: "legacy@example.com".into(),
                 password: "old123".into(),
@@ -1933,6 +2099,8 @@ mod tests {
         // New registration rejects <8 char password
         let short_pw = auth_register(
             State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
             Json(RegisterReq {
                 email: "new@example.com".into(),
                 password: "short77".into(),
@@ -1946,6 +2114,8 @@ mod tests {
         // Valid registration creates Argon2id hash & revocable hashed session
         let reg_resp = auth_register(
             State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
             Json(RegisterReq {
                 email: "new@example.com".into(),
                 password: "StrongPassword123!".into(),
@@ -1973,6 +2143,79 @@ mod tests {
             .into_response();
         assert_eq!(lo.status(), StatusCode::OK);
         assert!(state.user_from_headers(&auth_h).await.is_none());
+
+        // Login twice for user A and once for user B; logout-all revokes all of A without affecting B
+        let login_a1 = auth_login(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(LoginReq {
+                email: "new@example.com".into(),
+                password: "StrongPassword123!".into(),
+            }),
+        )
+        .await
+        .into_response();
+        let tok_a1 = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(login_a1.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let login_a2 = auth_login(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(LoginReq {
+                email: "new@example.com".into(),
+                password: "StrongPassword123!".into(),
+            }),
+        )
+        .await
+        .into_response();
+        let tok_a2 = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(login_a2.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut ha1 = HeaderMap::new();
+        ha1.insert("authorization", HeaderValue::from_str(&format!("Bearer {tok_a1}")).unwrap());
+        let mut ha2 = HeaderMap::new();
+        ha2.insert("authorization", HeaderValue::from_str(&format!("Bearer {tok_a2}")).unwrap());
+        assert!(state.user_from_headers(&ha1).await.is_some());
+        assert!(state.user_from_headers(&ha2).await.is_some());
+
+        let la = auth_logout_all(State(state.clone()), ha1.clone())
+            .await
+            .into_response();
+        assert_eq!(la.status(), StatusCode::OK);
+        assert!(state.user_from_headers(&ha1).await.is_none());
+        assert!(state.user_from_headers(&ha2).await.is_none());
+        // Legacy user B's migrated session is untouched
+        assert!(state.user_from_headers(&h).await.is_some());
+
+        // Expired session is rejected by user_from_headers
+        let expired_tok = generate_secret_token("act");
+        let expired_hash = hash_session_token(&expired_tok);
+        state.auth.write().await.sessions_by_hash.insert(
+            expired_hash,
+            StoredSession {
+                user_id: "u_legacy".into(),
+                email: "legacy@example.com".into(),
+                created_at: 100,
+                expires_at: Utc::now().timestamp() - 10,
+            },
+        );
+        let mut hexp = HeaderMap::new();
+        hexp.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {expired_tok}")).unwrap(),
+        );
+        assert!(state.user_from_headers(&hexp).await.is_none());
     }
 
     #[tokio::test]
@@ -2114,20 +2357,272 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limiter_throttles_and_extract_client_ip_only_trusts_loopback() {
+    async fn tier_clamps_extend_room_auth_and_warn_mode_no_ownership_hijack() {
+        assert_eq!(tier_limits("anonymous"), (ANON_MAX_TTL_SECS, 4));
+        assert_eq!(tier_limits("free"), (FREE_USER_MAX_TTL_SECS, 4));
+        assert_eq!(tier_limits("pro"), (PRO_USER_MAX_TTL_SECS, 12));
+        assert_eq!(tier_limits("team"), (PRO_USER_MAX_TTL_SECS, 32));
+
+        let tmp = TempDirGuard::new("am-sig-extend");
+        let state = AppState::load(
+            tmp.0.join("auth.json"),
+            tmp.0.join("analytics.json"),
+            None,
+            RoomAuthMode::Enforce,
+        )
+        .unwrap();
+
+        // Seed Pro user and Team user with valid sessions
+        let now = Utc::now().timestamp();
+        let pro_tok = generate_secret_token("act");
+        let team_tok = generate_secret_token("act");
+        {
+            let mut g = state.auth.write().await;
+            g.users_by_email.insert(
+                "pro@example.com".into(),
+                StoredUser {
+                    id: "u_pro".into(),
+                    email: "pro@example.com".into(),
+                    display_name: "Pro".into(),
+                    salt: String::new(),
+                    password_hash: "$argon2id$dummy".into(),
+                    password_algo: "argon2id".into(),
+                    tier: "pro".into(),
+                    created_at: now,
+                },
+            );
+            g.users_by_email.insert(
+                "team@example.com".into(),
+                StoredUser {
+                    id: "u_team".into(),
+                    email: "team@example.com".into(),
+                    display_name: "Team".into(),
+                    salt: String::new(),
+                    password_hash: "$argon2id$dummy".into(),
+                    password_algo: "argon2id".into(),
+                    tier: "team".into(),
+                    created_at: now,
+                },
+            );
+            g.sessions_by_hash.insert(
+                hash_session_token(&pro_tok),
+                StoredSession {
+                    user_id: "u_pro".into(),
+                    email: "pro@example.com".into(),
+                    created_at: now,
+                    expires_at: now + 3600,
+                },
+            );
+            g.sessions_by_hash.insert(
+                hash_session_token(&team_tok),
+                StoredSession {
+                    user_id: "u_team".into(),
+                    email: "team@example.com".into(),
+                    created_at: now,
+                    expires_at: now + 3600,
+                },
+            );
+        }
+
+        let mut h_pro = HeaderMap::new();
+        h_pro.insert("authorization", HeaderValue::from_str(&format!("Bearer {pro_tok}")).unwrap());
+        let mut h_team = HeaderMap::new();
+        h_team.insert("authorization", HeaderValue::from_str(&format!("Bearer {team_tok}")).unwrap());
+
+        let make_card = |id: &str, seats: u16| InviteCard {
+            version: 1,
+            room_id: id.into(),
+            topic: "Tier Test".into(),
+            host_name: "Host".into(),
+            host_endpoint_id: "ep_1".into(),
+            direct_addrs: vec![],
+            relay_url: None,
+            signaling_url: None,
+            expires_at: now + PRO_USER_MAX_TTL_SECS,
+            require_passcode: true,
+            max_members: seats,
+            max_turns: 50,
+        };
+
+        // Pro clamps to 12 seats; Team clamps to 32 seats
+        let r_pro = create_room(State(state.clone()), h_pro.clone(), Json(make_card("am-pro-1", 99)))
+            .await
+            .into_response();
+        assert_eq!(r_pro.status(), StatusCode::CREATED);
+        let b_pro: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_pro.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_pro["max_members"], serde_json::json!(12));
+        let pro_manage = b_pro["manage_token"].as_str().unwrap().to_string();
+
+        let r_team = create_room(State(state.clone()), h_team.clone(), Json(make_card("am-team-1", 99)))
+            .await
+            .into_response();
+        assert_eq!(r_team.status(), StatusCode::CREATED);
+        let b_team: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_team.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b_team["max_members"], serde_json::json!(32));
+
+        // extend_room checks: missing manage token -> 401; wrong manage token -> 403; wrong owner -> 403
+        assert_eq!(
+            extend_room(State(state.clone()), h_pro.clone(), Path("am-pro-1".into()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut h_pro_bad = h_pro.clone();
+        h_pro_bad.insert("x-room-manage-token", HeaderValue::from_static("rmt_wrong"));
+        assert_eq!(
+            extend_room(State(state.clone()), h_pro_bad, Path("am-pro-1".into()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut h_team_stolen = h_team.clone();
+        h_team_stolen.insert(
+            "x-room-manage-token",
+            HeaderValue::from_str(&pro_manage).unwrap(),
+        );
+        assert_eq!(
+            extend_room(State(state.clone()), h_team_stolen, Path("am-pro-1".into()))
+                .await
+                .into_response()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Warn mode: extending an anonymous room WITHOUT manage token succeeds but MUST NOT bind owner_user_id
+        let mut warn_state = state.clone();
+        warn_state.room_auth_mode = RoomAuthMode::Warn;
+        let r_anon = create_room(
+            State(warn_state.clone()),
+            HeaderMap::new(),
+            Json(make_card("am-anon-warn", 4)),
+        )
+        .await
+        .into_response();
+        assert_eq!(r_anon.status(), StatusCode::CREATED);
+        let ext_warn = extend_room(
+            State(warn_state.clone()),
+            h_pro.clone(),
+            Path("am-anon-warn".into()),
+        )
+        .await
+        .into_response();
+        assert_eq!(ext_warn.status(), StatusCode::OK);
+        let rec_owner = warn_state
+            .rooms
+            .read()
+            .await
+            .get("am-anon-warn")
+            .unwrap()
+            .owner_user_id
+            .clone();
+        assert!(
+            rec_owner.is_none(),
+            "Warn mode extend without manage token must never bind owner_user_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_ip_extraction_and_router_middleware_and_body_limit() {
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
         // Non-loopback peer CANNOT spoof X-Real-IP
         let external: SocketAddr = "198.51.100.7:54321".parse().unwrap();
         assert_eq!(extract_client_ip(&hdrs, Some(external)), "198.51.100.7");
-        // Loopback reverse proxy (Nginx) CAN forward X-Real-IP
+        // Loopback reverse proxy (Nginx IPv4 and IPv4-mapped IPv6) CAN forward X-Real-IP
         let loopback: SocketAddr = "127.0.0.1:54321".parse().unwrap();
         assert_eq!(extract_client_ip(&hdrs, Some(loopback)), "203.0.113.9");
+        let v4_mapped_lo: SocketAddr = "[::ffff:127.0.0.1]:54321".parse().unwrap();
+        assert_eq!(extract_client_ip(&hdrs, Some(v4_mapped_lo)), "203.0.113.9");
 
+        // Multi-hop XFF uses RIGHTMOST hop and canonicalizes IPv6
+        let mut xff_h = HeaderMap::new();
+        xff_h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 2001:0db8:0000:0000::1"),
+        );
+        assert_eq!(extract_client_ip(&xff_h, Some(loopback)), "2001:db8::1");
+
+        // RateLimiter respects per-bucket window_secs
         let rl = RateLimiter::default();
         for _ in 0..3 {
             assert!(rl.check("auth:1.2.3.4", 3, 60).await.is_ok());
         }
         assert!(rl.check("auth:1.2.3.4", 3, 60).await.is_err());
+
+        // Real router integration: verify rate_limit_middleware (429 + Retry-After) and DefaultBodyLimit (413)
+        let tmp = TempDirGuard::new("am-sig-router");
+        let state = AppState::load(
+            tmp.0.join("auth.json"),
+            tmp.0.join("analytics.json"),
+            None,
+            RoomAuthMode::Enforce,
+        )
+        .unwrap();
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn raw_http(addr: SocketAddr, req_bytes: &[u8]) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req_bytes).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 1. Oversized body (> 64KB) rejected with 413
+        let big_body = "a".repeat(MAX_BODY_BYTES + 128);
+        let big_req = format!(
+            "POST /v1/auth/register HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            big_body.len(),
+            big_body
+        );
+        let big_resp = raw_http(addr, big_req.as_bytes()).await;
+        assert!(
+            big_resp.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got: {}",
+            big_resp.lines().next().unwrap_or("")
+        );
+
+        // 2. Hit /v1/auth/register >10 times from same X-Real-IP -> 429 with Retry-After header
+        let small = r#"{"email":"bad","password":"short"}"#;
+        let small_req = format!(
+            "POST /v1/auth/register HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            small.len(),
+            small
+        );
+        for _ in 0..10 {
+            let r = raw_http(addr, small_req.as_bytes()).await;
+            assert!(r.starts_with("HTTP/1.1 400"), "expected 400 before limit, got: {}", r.lines().next().unwrap_or(""));
+        }
+        let limited = raw_http(addr, small_req.as_bytes()).await;
+        assert!(
+            limited.starts_with("HTTP/1.1 429"),
+            "expected 429 Too Many Requests, got: {}",
+            limited.lines().next().unwrap_or("")
+        );
+        assert!(
+            limited.to_ascii_lowercase().contains("retry-after:"),
+            "429 response must include Retry-After header"
+        );
+
+        srv.abort();
     }
 }

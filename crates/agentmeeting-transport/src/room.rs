@@ -368,6 +368,9 @@ pub struct GuestSessionInner {
 impl RoomHandle {
     /// Start a new ephemeral Host-Star meeting room.
     pub async fn start_host(cfg: HostConfig) -> Result<Self> {
+        if cfg.host_role == SenderRole::System {
+            bail!("不允许以 System 角色发起会议");
+        }
         let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()]).await?;
         let mut ep_addr = endpoint.addr();
         for _ in 0..20 {
@@ -437,7 +440,9 @@ impl RoomHandle {
                         initial_sig_bytes = bytes;
                         manage_token = tok;
                         if let Some(exp) = srv_exp {
-                            invite_card.expires_at = invite_card.expires_at.min(exp);
+                            if exp > now {
+                                invite_card.expires_at = invite_card.expires_at.min(exp);
+                            }
                         }
                         if let Some(max_m) = srv_max_members {
                             invite_card.max_members = invite_card.max_members.min(max_m).max(2);
@@ -572,6 +577,9 @@ impl RoomHandle {
 
     /// Join an existing AgentMeeting room via an `InviteCard`.
     pub async fn join_guest(cfg: GuestConfig) -> Result<Self> {
+        if cfg.role == SenderRole::System {
+            bail!("不允许以 System 角色加入会议");
+        }
         if cfg.invite_card.is_expired() {
             bail!("该会议卡片已过期，请向发起方获取新卡片");
         }
@@ -1139,6 +1147,13 @@ impl RoomHandle {
                 if h.closed.load(Ordering::Relaxed) {
                     bail!("会议已关闭，无法发送消息");
                 }
+                let effective_role = match role_override {
+                    Some(SenderRole::System) => {
+                        bail!("不允许普通消息伪造 System 角色");
+                    }
+                    Some(r) => r,
+                    None => h.local_member.role,
+                };
                 let turns = h.turns_used.load(Ordering::Relaxed);
                 if turns >= h.invite_card.max_turns {
                     bail!(
@@ -1161,14 +1176,6 @@ impl RoomHandle {
                     .find(|m| m.member_id == h.local_member.member_id)
                     .map(|m| m.name.clone())
                     .unwrap_or_else(|| h.local_member.name.clone());
-
-                let effective_role = match role_override {
-                    Some(SenderRole::System) => {
-                        bail!("不允许普通消息伪造 System 角色");
-                    }
-                    Some(r) => r,
-                    None => h.local_member.role,
-                };
 
                 let msg = ChatMessage {
                     seq,
@@ -1936,7 +1943,15 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         }
     };
 
-    // 3. Validate room expiry, passcode, and optional owner_token.
+    // 3. Validate role, room expiry, passcode, and optional owner_token.
+    if role == SenderRole::System {
+        warn!(
+            "rejected JoinRequest attempting to spoof SenderRole::System from endpoint {}",
+            remote_ep_id
+        );
+        let _ = reject_peer(&host, &mut send_stream, "不允许以 System 角色加入会议").await;
+        return Ok(());
+    }
     if host.closed.load(Ordering::Relaxed) || host.invite_card.is_expired() {
         let _ = reject_peer(&host, &mut send_stream, "会议已结束或过期").await;
         return Ok(());
@@ -2503,7 +2518,13 @@ async fn lock_room_on_signaling(
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);
     }
-    let _ = req.send().await;
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling lock {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling lock {} request failed: {e}", room_id),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -2525,7 +2546,13 @@ async fn unlock_room_on_signaling(
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);
     }
-    let _ = req.send().await;
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling unlock {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling unlock {} request failed: {e}", room_id),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -2587,6 +2614,12 @@ async fn delete_room_on_signaling(
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);
     }
-    let _ = req.send().await;
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling delete {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling delete {} request failed: {e}", room_id),
+        _ => {}
+    }
     Ok(())
 }

@@ -181,6 +181,11 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
         }
         if trimmed == "/status" {
             let st = room.status().await;
+            let turns_cap = if st.max_turns == 0 {
+                "不限".to_string()
+            } else {
+                st.max_turns.to_string()
+            };
             println!(
                 "📊 房间状态: {} | 成员: {}/{} (锁定={}) | 轮数: {}/{}",
                 st.room_id,
@@ -188,7 +193,7 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 st.max_members,
                 st.room_locked,
                 st.turns_used,
-                st.max_turns
+                turns_cap
             );
             let roster: Vec<String> = st
                 .members

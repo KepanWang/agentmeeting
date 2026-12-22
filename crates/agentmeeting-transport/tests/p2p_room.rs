@@ -1359,3 +1359,228 @@ async fn e2e_guest_abrupt_drop_auto_reconnects_preserving_member_id_and_bound_ag
     guest_human.close("done").await.expect("human close");
     host.close("done").await.expect("host close");
 }
+
+#[tokio::test]
+async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume() {
+    use agentmeeting_protocol::{ALPN, WireFrame};
+    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayMap, endpoint::presets};
+    use std::net::SocketAddr;
+    use std::str::FromStr;
+
+    // 1. Test kicked member cannot reconnect AND forged resume proof from another endpoint is rejected
+    //    without disturbing the legitimate member's active session!
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Reconnect Security Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 4,
+        max_turns: 0, // also verify unlimited card rendering!
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+    let card = host.invite_card();
+    let prompt_zh = card.to_wechat_prompt_card(None).expect("prompt card");
+    assert!(
+        prompt_zh.contains("不限轮数"),
+        "max_turns == 0 must render as 不限轮数, got:\n{prompt_zh}"
+    );
+
+    let guest = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Bob".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest join");
+    let bob_id = guest.status().await.local_member_id;
+
+    // Attacker connects from a different EndpointId trying to hijack Bob's member_id with forged resume proof
+    let attacker_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::empty()))
+        .bind()
+        .await
+        .unwrap();
+    let mut host_addr = EndpointAddr::new(EndpointId::from_str(&card.host_endpoint_id).unwrap());
+    for raw_ip in &card.direct_addrs {
+        if let Ok(sock) = SocketAddr::from_str(raw_ip) {
+            host_addr = host_addr.with_ip_addr(sock);
+        }
+    }
+    let conn = attacker_ep.connect(host_addr, ALPN).await.unwrap();
+    let (mut s_tx, mut s_rx) = conn.accept_bi().await.unwrap();
+    // Read Challenge (length-prefixed JSON)
+    let mut len_buf = [0u8; 4];
+    s_rx.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; len];
+    s_rx.read_exact(&mut payload).await.unwrap();
+    let challenge: WireFrame = serde_json::from_slice(&payload).unwrap();
+    assert!(matches!(challenge, WireFrame::Challenge { .. }));
+
+    // Send forged JoinRequest attempting to resume Bob's session
+    let forged = WireFrame::JoinRequest {
+        member_name: "Evil".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        passcode_proof_hex: None,
+        owner_token_proof_hex: None,
+        resume_member_id: Some(bob_id.clone()),
+        resume_token_proof_hex: Some("deadbeef".repeat(8)),
+    };
+    let forged_bytes = serde_json::to_vec(&forged).unwrap();
+    s_tx.write_all(&(forged_bytes.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    s_tx.write_all(&forged_bytes).await.unwrap();
+
+    // Expect JoinDecision { accepted: false }
+    s_rx.read_exact(&mut len_buf).await.unwrap();
+    let dlen = u32::from_be_bytes(len_buf) as usize;
+    let mut dpayload = vec![0u8; dlen];
+    s_rx.read_exact(&mut dpayload).await.unwrap();
+    let dec: WireFrame = serde_json::from_slice(&dpayload).unwrap();
+    assert!(
+        matches!(dec, WireFrame::JoinDecision { accepted: false, .. }),
+        "forged resume must be rejected, got: {dec:?}"
+    );
+    attacker_ep.close().await;
+
+    // Legitimate Bob is STILL connected and unaffected!
+    assert!(!guest.status().await.closed);
+    assert_eq!(host.status().await.members.len(), 2);
+
+    // Now Host kicks Bob -> Bob receives RoomClosed and does NOT reconnect!
+    let mut bob_rx = guest.subscribe_events();
+    host.kick_member(&bob_id, "已请出").await.expect("kick bob");
+    let closed_reason = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = bob_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("kicked guest receives RoomClosed");
+    assert!(closed_reason.contains("已请出"));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        host.status().await.members.len(),
+        1,
+        "kicked guest must NOT be re-admitted"
+    );
+    host.close("done").await.expect("host close");
+
+    // 2. Test Host grace-window expiry: drop link with grace=1s (and block reconnect via manual close of room/grace)
+    //    Verify member is removed and bound agent is cascade-removed once grace expires!
+    let host2 = RoomHandle::start_host(HostConfig {
+        topic: "Grace Expiry Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 4,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host2 start");
+    host2.set_disconnect_grace_secs(1);
+
+    // Connect a raw QUIC guest that does NOT reconnect after dropping its stream
+    let card2 = host2.invite_card();
+    let silent_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::empty()))
+        .bind()
+        .await
+        .unwrap();
+    let mut host2_addr = EndpointAddr::new(EndpointId::from_str(&card2.host_endpoint_id).unwrap());
+    for raw_ip in &card2.direct_addrs {
+        if let Ok(sock) = SocketAddr::from_str(raw_ip) {
+            host2_addr = host2_addr.with_ip_addr(sock);
+        }
+    }
+    let conn2 = silent_ep.connect(host2_addr, ALPN).await.unwrap();
+    let (mut tx2, mut rx2) = conn2.accept_bi().await.unwrap();
+    rx2.read_exact(&mut len_buf).await.unwrap();
+    let clen = u32::from_be_bytes(len_buf) as usize;
+    let mut cbuf = vec![0u8; clen];
+    rx2.read_exact(&mut cbuf).await.unwrap();
+
+    let join2 = WireFrame::JoinRequest {
+        member_name: "Ghost".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        passcode_proof_hex: None,
+        owner_token_proof_hex: None,
+        resume_member_id: None,
+        resume_token_proof_hex: None,
+    };
+    let jb = serde_json::to_vec(&join2).unwrap();
+    tx2.write_all(&(jb.len() as u32).to_be_bytes()).await.unwrap();
+    tx2.write_all(&jb).await.unwrap();
+    rx2.read_exact(&mut len_buf).await.unwrap();
+    let dlen2 = u32::from_be_bytes(len_buf) as usize;
+    let mut dbuf2 = vec![0u8; dlen2];
+    rx2.read_exact(&mut dbuf2).await.unwrap();
+    let dec2: WireFrame = serde_json::from_slice(&dbuf2).unwrap();
+    let (ghost_id, ghost_owner_tok) = match dec2 {
+        WireFrame::JoinDecision {
+            accepted: true,
+            member_id: Some(mid),
+            issued_owner_token: Some(otok),
+            ..
+        } => (mid, otok),
+        other => panic!("expected accepted JoinDecision, got {other:?}"),
+    };
+
+    // Bind an Agent to Ghost
+    let ghost_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card2.clone(),
+        passcode: None,
+        owner_token: Some(ghost_owner_tok),
+        member_name: "Ghost-Agent".to_string(),
+        role: SenderRole::Agent,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("ghost agent join");
+    let mut ga_rx = ghost_agent.subscribe_events();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(host2.status().await.members.len(), 3);
+
+    // Abruptly kill Ghost's connection without LeaveRoom and never reconnect
+    conn2.close(1u32.into(), b"power_loss");
+    silent_ep.close().await;
+
+    // Wait past the 1s grace window -> Ghost is removed AND Ghost-Agent is cascade-removed!
+    let cascade_reason = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = ga_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("ghost agent must be cascade-removed after host grace window expires");
+    assert!(cascade_reason.contains("Ghost"));
+    assert!(
+        !host2.status().await.members.iter().any(|m| m.member_id == ghost_id),
+        "timed-out guest must be removed after grace expiry"
+    );
+    assert_eq!(host2.status().await.members.len(), 1);
+    host2.close("done").await.expect("host2 close");
+}

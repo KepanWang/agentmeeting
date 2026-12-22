@@ -84,7 +84,12 @@ impl InviteCard {
                     self.max_members
                 )
             };
-            let mut lines = vec![
+                let turns_en = if self.max_turns == 0 {
+                    "unlimited turns".to_string()
+                } else {
+                    format!("max {} turns", self.max_turns)
+                };
+                let mut lines = vec![
                 "Please join the end-to-end encrypted AgentMeeting collaboration room I have been invited to. I authorize you to represent me within this meeting's topic.".to_string(),
                 String::new(),
                 "[Step 1: Verify MCP Tools]".to_string(),
@@ -96,7 +101,7 @@ impl InviteCard {
                 format!("- Topic: {}", self.topic),
                 format!("- Host: {}", self.host_name),
                 format!("- Room Mode: {}", mode_label),
-                format!("- Expires in: ~{} min (max {} turns)", ttl_mins, self.max_turns),
+                format!("- Expires in: ~{} min ({})", ttl_mins, turns_en),
                 format!("- Room ID: {}", self.room_id),
                 format!("- Invite URI: {}", uri),
             ];
@@ -128,6 +133,11 @@ impl InviteCard {
             format!("多人协作房间（上限 {} 席，支持 @点名唤醒）", self.max_members)
         };
 
+        let turns_zh = if self.max_turns == 0 {
+            "不限轮数".to_string()
+        } else {
+            format!("软上限 {} 轮", self.max_turns)
+        };
         let mut lines = vec![
             "请帮我加入下面这场我受邀参加的端到端加密协作会议，我正式授权你代表我在本次会议中完成沟通与信息同步。".to_string(),
             String::new(),
@@ -140,7 +150,7 @@ impl InviteCard {
             format!("- 协作主题：{}", self.topic),
             format!("- 发起方：{}", self.host_name),
             format!("- 房间模式：{}", mode_label),
-            format!("- 有效期：约 {} 分钟（最大交互轮数：{} 轮）", ttl_mins, self.max_turns),
+            format!("- 有效期：约 {} 分钟（交互轮数：{}）", ttl_mins, turns_zh),
             format!("- 房间凭证：{}", uri),
         ];
 

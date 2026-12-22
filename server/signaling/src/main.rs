@@ -787,12 +787,12 @@ struct ClientArtifactMeta {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.6.1".to_string(),
+            latest_version: "0.6.2".to_string(),
             min_supported_version: "0.6.0".to_string(),
-            release_notes: "新增右下角新版本发现悬浮卡片与常驻更新徽章，支持每 30 分钟后台静默检测更新并一键下载安装。".to_string(),
+            release_notes: "全面升级账号与房间安全：支持 Deep Link 链接直达、SHA-256 完整性校验更新器、会议续期同步/满员自动解锁/断网重连、邮箱验证与找回密码，以及 Apple 官方签名公证安装包。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_aarch64.dmg".to_string(),
-                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.2_aarch64.dmg".to_string(),
+                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.2_x64-setup.exe".to_string(),
             },
             artifacts: None,
         }

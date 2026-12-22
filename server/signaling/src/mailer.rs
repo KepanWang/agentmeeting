@@ -1,7 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use lettre::address::Address;
 use lettre::message::{header::ContentType, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::extension::ClientId;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use std::fmt;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -10,7 +13,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EmailMessage {
     pub to: String,
     pub subject: String,
@@ -18,14 +21,40 @@ pub struct EmailMessage {
     pub text: String,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for EmailMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailMessage")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("html", &"<redacted>")
+            .field("text", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: String,
-    pub from: String,
+    pub from: Mailbox,
+    pub ehlo_domain: String,
     pub use_starttls: bool,
+}
+
+impl fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("from", &self.from.to_string())
+            .field("ehlo_domain", &self.ehlo_domain)
+            .field("use_starttls", &self.use_starttls)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -34,6 +63,39 @@ pub enum Mailer {
     Smtp(SmtpConfig),
     #[cfg(test)]
     Memory(Arc<Mutex<Vec<EmailMessage>>>),
+}
+
+pub fn parse_bare_email_address(raw: &str) -> Result<Address> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.len() > 254 {
+        bail!("email address length out of range");
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20
+            || b >= 0x7f
+            || matches!(b, b'<' | b'>' | b',' | b';' | b'"' | b'\'' | b'\\')
+    }) {
+        bail!("email address contains disallowed characters");
+    }
+    let addr: Address = trimmed
+        .parse()
+        .with_context(|| "invalid bare email address")?;
+    let domain = addr.domain();
+    if !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.') {
+        bail!("email domain must be a valid FQDN");
+    }
+    Ok(addr)
+}
+
+pub fn select_smtp_starttls(port: u16, tls_mode_override: Option<&str>) -> bool {
+    match tls_mode_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("starttls") => true,
+        Some("implicit" | "smtps" | "tls") => false,
+        _ => port == 587,
+    }
 }
 
 impl Mailer {
@@ -68,24 +130,24 @@ impl Mailer {
 
         // Port 465 uses implicit TLS (default for Tencent Exmail & Aliyun DirectMail);
         // port 587 uses STARTTLS unless explicitly overridden.
-        let use_starttls = match env_prefer("AGENTMEETING_SMTP_TLS_MODE", "AGENTCHAT_SMTP_TLS_MODE")
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("starttls") => true,
-            Some("implicit" | "smtps" | "tls") => false,
-            _ => port == 587,
-        };
+        let tls_mode = env_prefer("AGENTMEETING_SMTP_TLS_MODE", "AGENTCHAT_SMTP_TLS_MODE");
+        let use_starttls = select_smtp_starttls(port, tls_mode.as_deref());
 
-        let from = env_prefer("AGENTMEETING_MAIL_FROM", "AGENTCHAT_MAIL_FROM")
+        let from_raw = env_prefer("AGENTMEETING_MAIL_FROM", "AGENTCHAT_MAIL_FROM")
             .unwrap_or_else(|| format!("AgentMeeting <{username}>"));
+        let Ok(from_box) = from_raw.parse::<Mailbox>() else {
+            warn!("Invalid AGENTMEETING_MAIL_FROM mailbox syntax; falling back to disabled mailer");
+            return Self::Disabled;
+        };
+        let ehlo_domain = from_box.email.domain().to_string();
 
         Self::Smtp(SmtpConfig {
             host,
             port,
             username,
             password,
-            from,
+            from: from_box,
+            ehlo_domain,
             use_starttls,
         })
     }
@@ -101,6 +163,8 @@ impl Mailer {
     }
 
     pub async fn send(&self, msg: EmailMessage) -> Result<()> {
+        // Strictly validate recipient as a bare email address (blocks RFC 5322 "Display <addr>" smuggling!).
+        let to_addr = parse_bare_email_address(&msg.to)?;
         match self {
             Self::Disabled => {
                 // Never log raw verification/reset tokens or message bodies!
@@ -111,17 +175,9 @@ impl Mailer {
                 Ok(())
             }
             Self::Smtp(cfg) => {
-                let from_box: Mailbox = cfg
-                    .from
-                    .parse()
-                    .with_context(|| "invalid AGENTMEETING_MAIL_FROM address")?;
-                let to_box: Mailbox = msg
-                    .to
-                    .parse()
-                    .with_context(|| "invalid recipient email address")?;
-
+                let to_box = Mailbox::new(None, to_addr);
                 let email = Message::builder()
-                    .from(from_box)
+                    .from(cfg.from.clone())
                     .to(to_box)
                     .subject(&msg.subject)
                     .multipart(
@@ -149,6 +205,7 @@ impl Mailer {
                 };
                 let transport = builder
                     .port(cfg.port)
+                    .hello_name(ClientId::Domain(cfg.ehlo_domain.clone()))
                     .credentials(creds)
                     .timeout(Some(Duration::from_secs(12)))
                     .build();
@@ -275,4 +332,57 @@ fn env_prefer(primary: &str, legacy: &str) -> Option<String> {
         .or_else(|| std::env::var(legacy).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bare_email_blocks_rfc5322_display_name_smuggling() {
+        assert!(parse_bare_email_address("alice@example.com").is_ok());
+        assert!(parse_bare_email_address("alice+tag@sub.example.co.uk").is_ok());
+        assert!(parse_bare_email_address("a1 <victim@example.com>").is_err());
+        assert!(parse_bare_email_address("<victim@example.com>").is_err());
+        assert!(parse_bare_email_address("alice@example.com, bob@example.com").is_err());
+        assert!(parse_bare_email_address("alice@localhost").is_err());
+        assert!(parse_bare_email_address("alice@example.com\r\nBcc: evil@x.com").is_err());
+    }
+
+    #[test]
+    fn templates_escape_html_strip_crlf_and_redact_debug() {
+        let msg = build_verify_email_message(
+            "https://api.agentmeeting.panketech.com",
+            "alice@example.com",
+            "Alice\r\n<script>alert(1)</script>",
+            "emv_secret_token_12345",
+        );
+        assert!(!msg.html.contains("<script>"));
+        assert!(msg.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(msg.text.starts_with("你好，Alice  <script>alert(1)</script>："));
+        let dbg = format!("{msg:?}");
+        assert!(!dbg.contains("emv_secret_token_12345"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn smtp_tls_mode_defaults_implicit_465_and_starttls_587() {
+        assert!(!select_smtp_starttls(465, None));
+        assert!(select_smtp_starttls(587, None));
+        assert!(select_smtp_starttls(465, Some("starttls")));
+        assert!(!select_smtp_starttls(587, Some("implicit")));
+    }
+
+    #[tokio::test]
+    async fn mailer_send_rejects_non_bare_recipient_before_dispatch() {
+        let (mailer, outbox) = Mailer::in_memory();
+        let bad = EmailMessage {
+            to: "Alias <victim@example.com>".to_string(),
+            subject: "test".to_string(),
+            html: "<p>hi</p>".to_string(),
+            text: "hi".to_string(),
+        };
+        assert!(mailer.send(bad).await.is_err());
+        assert!(outbox.lock().await.is_empty());
+    }
 }

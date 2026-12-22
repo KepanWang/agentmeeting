@@ -212,6 +212,11 @@ pub enum WireFrame {
         /// When verified by Host, binds this Agent as belonging to the Host Owner.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_token_proof_hex: Option<String>,
+        /// Optional session resume credentials for automatic reconnect after transient QUIC drop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_member_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token_proof_hex: Option<String>,
     },
     /// Sent by Host after verifying passcode, room lock, and optional human approval.
     JoinDecision {
@@ -224,6 +229,9 @@ pub enum WireFrame {
         /// so this Guest Human can also 1-click pull & bind their own local Agents!
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued_owner_token: Option<String>,
+        /// Per-member secret reconnect token issued by Host on initial join (for seamless reconnect).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconnect_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         #[serde(default)]
@@ -272,6 +280,10 @@ pub enum WireFrame {
     RoomLockChanged { locked: bool },
     /// Host -> All room expiry extension (e.g. Host registered/logged in mid-meeting).
     RoomExtended { new_expires_at: i64 },
+    /// Host -> Sender (and local Host UI): soft turn-limit guardrail reached (room stays alive!).
+    TurnLimitReached { turns_used: u32, max_turns: u32 },
+    /// Host -> All: updated soft turn-limit guardrail (`0` = unlimited).
+    MaxTurnsUpdated { max_turns: u32 },
     /// Client -> Host active listening status update (MCP `meeting_wait` active vs paused/idle).
     UpdatePresence { listening: bool },
     /// Host -> All broadcast of a member's listening status change.

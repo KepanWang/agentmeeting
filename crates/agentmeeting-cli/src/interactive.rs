@@ -120,6 +120,39 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 RoomEvent::RoomExtended { expires_at } => {
                     println!("\n⏱️ 会议有效期已延长（新到期时间戳: {expires_at}）");
                 }
+                RoomEvent::TurnLimitReached {
+                    turns_used,
+                    max_turns,
+                } => {
+                    println!(
+                        "\n⏸️ 已达到软轮数护栏上限（{turns_used}/{max_turns} 轮），发言已暂停（会议仍保持连接，房主可调高或取消轮数限制）"
+                    );
+                }
+                RoomEvent::MaxTurnsUpdated { max_turns } => {
+                    if max_turns == 0 {
+                        println!("\n🔓 房主已将轮数护栏调整为「不限轮数」");
+                    } else {
+                        println!("\n🔧 房主已将轮数护栏上限调整为 {max_turns} 轮");
+                    }
+                }
+                RoomEvent::ConnectionStateChanged {
+                    state,
+                    attempt,
+                    reason,
+                } => {
+                    let detail = reason.as_deref().unwrap_or("");
+                    match state.as_str() {
+                        "reconnecting" => {
+                            println!("\n🔄 P2P 连接波动，正在自动重连（第 {attempt} 次）{detail}");
+                        }
+                        "connected" => {
+                            println!("\n🟢 P2P 连接已自动恢复");
+                        }
+                        _ => {
+                            println!("\n🔴 P2P 连接已断开：{detail}");
+                        }
+                    }
+                }
                 RoomEvent::MemberPresenceChanged { .. } => {}
                 RoomEvent::MemberRenamed {
                     old_name, new_name, ..

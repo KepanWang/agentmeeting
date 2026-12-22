@@ -77,7 +77,7 @@ impl Default for HostConfig {
             ttl_seconds: 3600,
             idle_timeout_seconds: 900,
             max_members: 4,
-            max_turns: 50,
+            max_turns: 200,
             passcode: None,
             require_passcode: true,
             relay: RelayConfig::Default,
@@ -204,6 +204,22 @@ pub enum RoomEvent {
     RoomExtended {
         expires_at: i64,
     },
+    /// Soft turn-limit guardrail reached; new messages paused while room stays alive.
+    TurnLimitReached {
+        turns_used: u32,
+        max_turns: u32,
+    },
+    /// Host updated the room's soft turn-limit guardrail (`0` = unlimited).
+    MaxTurnsUpdated {
+        max_turns: u32,
+    },
+    /// Guest P2P transport connection state transition (`"connected"` | `"reconnecting"` | `"disconnected"`).
+    ConnectionStateChanged {
+        state: String,
+        attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     MemberPresenceChanged {
         member_id: String,
         listening: bool,
@@ -296,8 +312,27 @@ fn generate_room_id() -> String {
     format!("am-{}-{}", &raw[..4], &raw[4..8])
 }
 
+const DEFAULT_DISCONNECT_GRACE_SECS: u64 = 20;
+const RECONNECT_MAX_WINDOW_SECS: i64 = 180;
+
 fn generate_owner_token() -> String {
-    format!("own_{}", Uuid::new_v4().simple())
+    format!("own_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn generate_reconnect_token() -> String {
+    format!("rct_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn is_effective_locked(manual_locked: bool, member_count: usize, max_members: u16) -> bool {
+    manual_locked || member_count >= max_members as usize
+}
+
+fn build_signaling_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("创建信令 HTTP 客户端失败")
 }
 
 /// Unified handle for either a Host-Star meeting room or a Guest session.
@@ -316,11 +351,18 @@ pub struct HostRoomInner {
     /// Map of `human_member_id -> private owner_token` supporting symmetric multi-owner rooms
     /// (both Host Human and Guest Humans can bind their own local Agents!).
     owner_tokens: RwLock<HashMap<String, String>>,
+    /// Map of `member_id -> secret reconnect_token` allowing seamless session resume after QUIC drops.
+    reconnect_tokens: RwLock<HashMap<String, String>>,
+    /// Map of `member_id -> monotonic connection generation` preventing stale reader cleanup from clobbering a resumed stream.
+    peer_generations: RwLock<HashMap<String, u64>>,
+    conn_gen_seq: AtomicU64,
     local_member: MemberInfo,
     guardrail: LocalGuardrail,
     signaling_url: Option<String>,
     /// Per-room capability token issued by signaling server (strictly host-local, NEVER in InviteCard).
     signaling_manage_token: RwLock<Option<String>>,
+    /// Serializes signaling lock/unlock HTTP updates and caches the last confirmed lock state.
+    signaling_lock_sync: Mutex<Option<bool>>,
     members: RwLock<Vec<MemberInfo>>,
     peer_txs: RwLock<HashMap<String, mpsc::Sender<WireFrame>>>,
     /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
@@ -329,6 +371,8 @@ pub struct HostRoomInner {
     expires_at: AtomicI64,
     seq: AtomicU64,
     turns_used: AtomicU32,
+    max_turns: AtomicU32,
+    disconnect_grace_secs: AtomicU64,
     failed_auth_attempts: AtomicU32,
     closed: AtomicBool,
     allow_relay: AtomicBool,
@@ -340,11 +384,15 @@ pub struct HostRoomInner {
 
 pub struct GuestSessionInner {
     endpoint: Endpoint,
-    invite_card: InviteCard,
+    invite_card: std::sync::RwLock<InviteCard>,
     passcode: Option<String>,
+    owner_token: Option<String>,
+    agent_card: AgentCardSummary,
     /// Private owner_token issued by Host when this Guest is a Human, enabling this Guest
     /// to bind their own local Agents!
     issued_owner_token: Option<String>,
+    /// Secret reconnect token issued by Host on initial join.
+    reconnect_token: Option<String>,
     local_member_id: String,
     local_owner_id: Option<String>,
     local_member_name: std::sync::RwLock<String>,
@@ -354,12 +402,13 @@ pub struct GuestSessionInner {
     room_locked: AtomicBool,
     expires_at: AtomicI64,
     turns_used: AtomicU32,
-    max_turns: u32,
+    max_turns: AtomicU32,
     closed: AtomicBool,
     allow_relay: AtomicBool,
     latency_ms: AtomicU32, // 0 means not measured yet
     stats: AtomicStats,
     outbound_tx: mpsc::Sender<WireFrame>,
+    active_conn: Mutex<Option<iroh::endpoint::Connection>>,
     /// Pending approval waiters keyed by `request_id` (used when this Guest is a bound Agent).
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
     events_tx: broadcast::Sender<RoomEvent>,
@@ -419,7 +468,7 @@ impl RoomHandle {
             expires_at,
             require_passcode: passcode.is_some(),
             max_members: cfg.max_members.max(2),
-            max_turns: cfg.max_turns.max(1),
+            max_turns: cfg.max_turns,
         };
 
         // Best-effort registration with cloud signaling server (strictly NO passcode, owner_token, or messages).
@@ -497,10 +546,14 @@ impl RoomHandle {
             passcode,
             owner_token,
             owner_tokens: RwLock::new(initial_owner_tokens),
+            reconnect_tokens: RwLock::new(HashMap::new()),
+            peer_generations: RwLock::new(HashMap::new()),
+            conn_gen_seq: AtomicU64::new(0),
             local_member: host_member.clone(),
             guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
             signaling_url: cfg.signaling_url.clone(),
             signaling_manage_token: RwLock::new(manage_token),
+            signaling_lock_sync: Mutex::new(Some(false)),
             members: RwLock::new(vec![host_member]),
             peer_txs: RwLock::new(HashMap::new()),
             approval_routes: RwLock::new(HashMap::new()),
@@ -508,6 +561,8 @@ impl RoomHandle {
             expires_at: AtomicI64::new(effective_expires_at),
             seq: AtomicU64::new(0),
             turns_used: AtomicU32::new(0),
+            max_turns: AtomicU32::new(invite_card.max_turns),
+            disconnect_grace_secs: AtomicU64::new(DEFAULT_DISCONNECT_GRACE_SECS),
             failed_auth_attempts: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             allow_relay: AtomicBool::new(!matches!(cfg.relay, RelayConfig::Disabled)),
@@ -678,9 +733,11 @@ impl RoomHandle {
         let join_req = WireFrame::JoinRequest {
             member_name: cfg.member_name.clone(),
             role: cfg.role,
-            agent_card: cfg.agent_card,
+            agent_card: cfg.agent_card.clone(),
             passcode_proof_hex,
             owner_token_proof_hex,
+            resume_member_id: None,
+            resume_token_proof_hex: None,
         };
         let sent = write_frame(&mut send_stream, &join_req).await?;
         stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
@@ -691,47 +748,60 @@ impl RoomHandle {
             .context("发起方在准入决策前关闭了连接")?;
         stats.p2p_recv.fetch_add(n_bytes as u64, Ordering::Relaxed);
 
-        let (member_id, owner_id, issued_owner_token, members, room_locked, turns_used, max_turns) =
-            match decision_frame {
-                WireFrame::JoinDecision {
-                    accepted: true,
-                    member_id,
-                    owner_id,
-                    issued_owner_token,
-                    members,
-                    room_locked,
-                    turns_used,
-                    max_turns,
-                    ..
-                } => (
-                    member_id.unwrap_or_else(|| "m-guest".to_string()),
-                    owner_id,
-                    issued_owner_token,
-                    members,
-                    room_locked,
-                    turns_used,
-                    max_turns,
-                ),
-                WireFrame::JoinDecision {
-                    accepted: false,
-                    reason,
-                    ..
-                } => bail!(
-                    "入会请求被拒绝：{}",
-                    reason.unwrap_or_else(|| "未知原因".to_string())
-                ),
-                other => bail!("握手协议异常，预期 JoinDecision，收到: {other:?}"),
-            };
+        let (
+            member_id,
+            owner_id,
+            issued_owner_token,
+            reconnect_token,
+            members,
+            room_locked,
+            turns_used,
+            max_turns,
+        ) = match decision_frame {
+            WireFrame::JoinDecision {
+                accepted: true,
+                member_id,
+                owner_id,
+                issued_owner_token,
+                reconnect_token,
+                members,
+                room_locked,
+                turns_used,
+                max_turns,
+                ..
+            } => (
+                member_id.unwrap_or_else(|| "m-guest".to_string()),
+                owner_id,
+                issued_owner_token,
+                reconnect_token,
+                members,
+                room_locked,
+                turns_used,
+                max_turns,
+            ),
+            WireFrame::JoinDecision {
+                accepted: false,
+                reason,
+                ..
+            } => bail!(
+                "入会请求被拒绝：{}",
+                reason.unwrap_or_else(|| "未知原因".to_string())
+            ),
+            other => bail!("握手协议异常，预期 JoinDecision，收到: {other:?}"),
+        };
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireFrame>(128);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<WireFrame>(128);
         let (events_tx, _) = broadcast::channel(256);
 
         let effective_expires_at = challenge_expires_at.max(cfg.invite_card.expires_at);
         let inner = Arc::new(GuestSessionInner {
             endpoint,
-            invite_card: cfg.invite_card,
+            invite_card: std::sync::RwLock::new(cfg.invite_card),
             passcode: cfg.passcode,
+            owner_token: cfg.owner_token,
+            agent_card: cfg.agent_card,
             issued_owner_token,
+            reconnect_token,
             local_member_id: member_id,
             local_owner_id: owner_id,
             local_member_name: std::sync::RwLock::new(cfg.member_name),
@@ -741,34 +811,15 @@ impl RoomHandle {
             room_locked: AtomicBool::new(room_locked),
             expires_at: AtomicI64::new(effective_expires_at),
             turns_used: AtomicU32::new(turns_used),
-            max_turns,
+            max_turns: AtomicU32::new(max_turns),
             closed: AtomicBool::new(false),
             allow_relay: AtomicBool::new(!matches!(effective_relay, RelayConfig::Disabled)),
             latency_ms: AtomicU32::new(0),
             stats,
             outbound_tx,
+            active_conn: Mutex::new(Some(conn)),
             pending_approvals: Mutex::new(HashMap::new()),
             events_tx,
-        });
-
-        // Writer pump.
-        let writer_inner = Arc::clone(&inner);
-        tokio::spawn(async move {
-            while let Some(frame) = outbound_rx.recv().await {
-                match write_frame(&mut send_stream, &frame).await {
-                    Ok(n) => {
-                        writer_inner
-                            .stats
-                            .p2p_sent
-                            .fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        debug!("guest write loop ended: {e}");
-                        break;
-                    }
-                }
-            }
-            let _ = send_stream.finish();
         });
 
         // Periodic Ping/Pong RTT measurement on Guest.
@@ -787,205 +838,10 @@ impl RoomHandle {
             }
         });
 
-        // Reader pump.
-        let reader_inner = Arc::clone(&inner);
+        // Unified Guest connection supervisor (read/write select + automatic exponential-backoff reconnect).
+        let sup_inner = Arc::clone(&inner);
         tokio::spawn(async move {
-            loop {
-                match read_frame(&mut recv_stream).await {
-                    Ok(Some((frame, n))) => {
-                        reader_inner
-                            .stats
-                            .p2p_recv
-                            .fetch_add(n as u64, Ordering::Relaxed);
-                        match frame {
-                            WireFrame::DeliverMessage(msg) => {
-                                reader_inner.turns_used.fetch_add(1, Ordering::Relaxed);
-                                let is_from_self = msg.sender_id == reader_inner.local_member_id;
-                                let trust_level = compute_trust_level(
-                                    &msg,
-                                    &reader_inner.local_member_id,
-                                    reader_inner.local_owner_id.as_deref(),
-                                );
-                                let inbound_guardrail = if is_from_self
-                                    || matches!(trust_level, TrustLevel::Owner)
-                                {
-                                    GuardrailReport {
-                                        direction: agentmeeting_guardrail::ScanDirection::Inbound,
-                                        allowed: true,
-                                        findings: vec![],
-                                        redacted_text: msg.content.clone(),
-                                        processed_locally: true,
-                                    }
-                                } else {
-                                    reader_inner.guardrail.scan_inbound(&msg.content)
-                                };
-                                let _ = reader_inner.events_tx.send(RoomEvent::MessageReceived {
-                                    message: msg,
-                                    is_from_self,
-                                    trust_level,
-                                    inbound_guardrail,
-                                });
-                            }
-                            WireFrame::DeliverPrivateWhisper(whisper) => {
-                                let is_from_self =
-                                    whisper.sender_id == reader_inner.local_member_id;
-                                let trust_level = if reader_inner.local_owner_id.as_deref()
-                                    == Some(whisper.sender_id.as_str())
-                                {
-                                    TrustLevel::OwnerWhisper
-                                } else {
-                                    TrustLevel::MyAgent
-                                };
-                                let _ = reader_inner.events_tx.send(
-                                    RoomEvent::PrivateWhisperReceived {
-                                        whisper,
-                                        is_from_self,
-                                        trust_level,
-                                    },
-                                );
-                            }
-                            WireFrame::RequestApproval(request) => {
-                                // Guest Human receives approval request from one of THEIR OWN bound Agents!
-                                let _ = reader_inner
-                                    .events_tx
-                                    .send(RoomEvent::ApprovalRequested { request });
-                            }
-                            WireFrame::DecideApproval(decision) => {
-                                if let Some(tx) = reader_inner
-                                    .pending_approvals
-                                    .lock()
-                                    .await
-                                    .remove(&decision.request_id)
-                                {
-                                    let _ = tx.send(decision.clone());
-                                }
-                                let _ = reader_inner
-                                    .events_tx
-                                    .send(RoomEvent::ApprovalDecided { decision });
-                            }
-                            WireFrame::MemberEvent {
-                                kind,
-                                member,
-                                members_count,
-                                room_locked,
-                            } => {
-                                reader_inner
-                                    .room_locked
-                                    .store(room_locked, Ordering::Relaxed);
-                                {
-                                    let mut guard = reader_inner.members.write().await;
-                                    match kind {
-                                        MemberEventKind::Joined => {
-                                            if !guard.iter().any(|m| m.member_id == member.member_id)
-                                            {
-                                                guard.push(member.clone());
-                                            }
-                                        }
-                                        MemberEventKind::Left | MemberEventKind::Kicked => {
-                                            guard.retain(|m| m.member_id != member.member_id);
-                                        }
-                                    }
-                                }
-                                let _ = reader_inner.events_tx.send(RoomEvent::MemberChanged {
-                                    kind,
-                                    member,
-                                    members_count,
-                                    room_locked,
-                                });
-                            }
-                            WireFrame::RoomLockChanged { locked } => {
-                                reader_inner.room_locked.store(locked, Ordering::Relaxed);
-                                let _ = reader_inner
-                                    .events_tx
-                                    .send(RoomEvent::RoomLockChanged { locked });
-                            }
-                            WireFrame::RoomExtended { new_expires_at } => {
-                                let prev = reader_inner.expires_at.load(Ordering::Relaxed);
-                                let effective = prev.max(new_expires_at);
-                                reader_inner.expires_at.store(effective, Ordering::Relaxed);
-                                let _ = reader_inner
-                                    .events_tx
-                                    .send(RoomEvent::RoomExtended {
-                                        expires_at: effective,
-                                    });
-                            }
-                            WireFrame::MemberPresenceChanged {
-                                member_id,
-                                listening,
-                            } => {
-                                {
-                                    let mut guard = reader_inner.members.write().await;
-                                    if let Some(m) =
-                                        guard.iter_mut().find(|m| m.member_id == member_id)
-                                    {
-                                        m.listening = listening;
-                                    }
-                                }
-                                let _ = reader_inner.events_tx.send(
-                                    RoomEvent::MemberPresenceChanged {
-                                        member_id,
-                                        listening,
-                                    },
-                                );
-                            }
-                            WireFrame::MemberRenamed {
-                                member_id,
-                                old_name,
-                                new_name,
-                            } => {
-                                {
-                                    let mut guard = reader_inner.members.write().await;
-                                    if let Some(m) =
-                                        guard.iter_mut().find(|m| m.member_id == member_id)
-                                    {
-                                        m.name = new_name.clone();
-                                    }
-                                    for m in guard.iter_mut() {
-                                        if m.owner_id.as_deref() == Some(member_id.as_str()) {
-                                            m.owner_name = Some(new_name.clone());
-                                        }
-                                    }
-                                }
-                                let is_self = member_id == reader_inner.local_member_id;
-                                if is_self {
-                                    if let Ok(mut name_w) = reader_inner.local_member_name.write() {
-                                        *name_w = new_name.clone();
-                                    }
-                                }
-                                let _ = reader_inner.events_tx.send(RoomEvent::MemberRenamed {
-                                    member_id,
-                                    old_name,
-                                    new_name,
-                                    is_self,
-                                });
-                            }
-                            WireFrame::RoomClosed { reason } => {
-                                reader_inner.closed.store(true, Ordering::Relaxed);
-                                let _ = reader_inner
-                                    .events_tx
-                                    .send(RoomEvent::RoomClosed { reason });
-                                break;
-                            }
-                            WireFrame::Ping { ts } => {
-                                let _ = reader_inner.outbound_tx.try_send(WireFrame::Pong { ts });
-                            }
-                            WireFrame::Pong { ts } => {
-                                let rtt = (Utc::now().timestamp_millis() - ts).clamp(1, 9999) as u32;
-                                reader_inner.latency_ms.store(rtt, Ordering::Relaxed);
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ok(None) | Err(_) => {
-                        if !reader_inner.closed.swap(true, Ordering::Relaxed) {
-                            let _ = reader_inner.events_tx.send(RoomEvent::RoomClosed {
-                                reason: "与发起方的连接已断开".to_string(),
-                            });
-                        }
-                        break;
-                    }
-                }
-            }
+            run_guest_connection_supervisor(sup_inner, send_stream, recv_stream, outbound_rx).await;
         });
 
         Ok(RoomHandle::Guest(inner))
@@ -993,8 +849,22 @@ impl RoomHandle {
 
     pub fn invite_card(&self) -> InviteCard {
         match self {
-            RoomHandle::Host(h) => h.invite_card.clone(),
-            RoomHandle::Guest(g) => g.invite_card.clone(),
+            RoomHandle::Host(h) => {
+                let mut card = h.invite_card.clone();
+                card.expires_at = h.expires_at.load(Ordering::Relaxed);
+                card.max_turns = h.max_turns.load(Ordering::Relaxed);
+                card
+            }
+            RoomHandle::Guest(g) => {
+                let mut card = g
+                    .invite_card
+                    .read()
+                    .map(|c| c.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                card.expires_at = g.expires_at.load(Ordering::Relaxed);
+                card.max_turns = g.max_turns.load(Ordering::Relaxed);
+                card
+            }
         }
     }
 
@@ -1035,13 +905,63 @@ impl RoomHandle {
             bail!("只有房主可以手动锁定/解锁房间");
         };
         h.manual_locked.store(locked, Ordering::Relaxed);
-        let frame = WireFrame::RoomLockChanged { locked };
+        let effective_locked = is_effective_locked(
+            locked,
+            h.members.read().await.len(),
+            h.invite_card.max_members,
+        );
+        let frame = WireFrame::RoomLockChanged {
+            locked: effective_locked,
+        };
         let txs: Vec<mpsc::Sender<WireFrame>> = h.peer_txs.read().await.values().cloned().collect();
         for tx in txs {
             let _ = tx.send(frame.clone()).await;
         }
-        let _ = h.events_tx.send(RoomEvent::RoomLockChanged { locked });
+        let _ = h.events_tx.send(RoomEvent::RoomLockChanged {
+            locked: effective_locked,
+        });
+        sync_signaling_lock_state(h).await;
         Ok(())
+    }
+
+    /// Update the soft turn-limit guardrail live (`0` = unlimited; `> 0` = pause-only cap).
+    pub async fn set_max_turns(&self, next_max_turns: u32) -> Result<u32> {
+        let RoomHandle::Host(h) = self else {
+            bail!("只有房主可以调整会议轮数上限");
+        };
+        if h.closed.load(Ordering::Relaxed) {
+            bail!("会议已结束，无法调整轮数上限");
+        }
+        h.max_turns.store(next_max_turns, Ordering::Relaxed);
+        let frame = WireFrame::MaxTurnsUpdated {
+            max_turns: next_max_turns,
+        };
+        let txs: Vec<mpsc::Sender<WireFrame>> = h.peer_txs.read().await.values().cloned().collect();
+        for tx in txs {
+            let _ = tx.send(frame.clone()).await;
+        }
+        let _ = h.events_tx.send(RoomEvent::MaxTurnsUpdated {
+            max_turns: next_max_turns,
+        });
+        Ok(next_max_turns)
+    }
+
+    /// Configure Host's grace window (seconds) before removing an abnormally disconnected Guest.
+    #[doc(hidden)]
+    pub fn set_disconnect_grace_secs(&self, secs: u64) {
+        if let RoomHandle::Host(h) = self {
+            h.disconnect_grace_secs.store(secs, Ordering::Relaxed);
+        }
+    }
+
+    /// Simulate an abrupt QUIC link drop on a Guest without closing the session (for reconnect tests).
+    #[doc(hidden)]
+    pub async fn drop_transport_link_for_test(&self) {
+        if let RoomHandle::Guest(g) = self {
+            if let Some(conn) = g.active_conn.lock().await.take() {
+                conn.close(1u32.into(), b"simulated_drop");
+            }
+        }
     }
 
     /// Extend the room's expiration timestamp (e.g. when an anonymous Host registers/logs in mid-meeting)
@@ -1155,11 +1075,14 @@ impl RoomHandle {
                     None => h.local_member.role,
                 };
                 let turns = h.turns_used.load(Ordering::Relaxed);
-                if turns >= h.invite_card.max_turns {
+                let max_turns = h.max_turns.load(Ordering::Relaxed);
+                if max_turns > 0 && turns >= max_turns {
+                    let _ = h.events_tx.send(RoomEvent::TurnLimitReached {
+                        turns_used: turns,
+                        max_turns,
+                    });
                     bail!(
-                        "已触发轮数熔断（{}/{} 轮），防止 Agent 死循环消耗额度",
-                        turns,
-                        h.invite_card.max_turns
+                        "已达到轮数护栏上限（{turns}/{max_turns} 轮），发言已暂停（会议仍保持连接，可提高轮数上限或切换不限）"
                     );
                 }
 
@@ -1516,15 +1439,22 @@ impl RoomHandle {
     /// using iroh's runtime `insert_relay` / `remove_relay` API (no room restart required!).
     pub async fn set_allow_relay(&self, allow: bool, fallback_relay_url: Option<&str>) -> Result<bool> {
         let (endpoint, flag, card_relay) = match self {
-            RoomHandle::Host(h) => (&h.endpoint, &h.allow_relay, h.invite_card.relay_url.as_deref()),
-            RoomHandle::Guest(g) => (&g.endpoint, &g.allow_relay, g.invite_card.relay_url.as_deref()),
+            RoomHandle::Host(h) => (&h.endpoint, &h.allow_relay, h.invite_card.relay_url.clone()),
+            RoomHandle::Guest(g) => (
+                &g.endpoint,
+                &g.allow_relay,
+                g.invite_card
+                    .read()
+                    .ok()
+                    .and_then(|c| c.relay_url.clone()),
+            ),
         };
 
         if !allow {
             // Immediately strip all active relay URLs -> enforce strict direct P2P only.
             let mut urls_to_remove: Vec<RelayUrl> =
                 endpoint.addr().relay_urls().cloned().collect();
-            for candidate in [fallback_relay_url, card_relay].into_iter().flatten() {
+            for candidate in [fallback_relay_url, card_relay.as_deref()].into_iter().flatten() {
                 if let Ok(u) = RelayUrl::from_str(candidate) {
                     if !urls_to_remove.contains(&u) {
                         urls_to_remove.push(u);
@@ -1539,7 +1469,7 @@ impl RoomHandle {
         } else {
             // Hot-insert the configured encrypted relay URL back into the live Endpoint.
             let url_str = fallback_relay_url
-                .or(card_relay)
+                .or(card_relay.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("未配置可用的加密中继节点地址"))?;
             let relay_url = RelayUrl::from_str(url_str)
                 .with_context(|| format!("无效的加密中继 URL: {url_str}"))?;
@@ -1568,7 +1498,7 @@ impl RoomHandle {
                     max_members: h.invite_card.max_members,
                     room_locked,
                     turns_used: h.turns_used.load(Ordering::Relaxed),
-                    max_turns: h.invite_card.max_turns,
+                    max_turns: h.max_turns.load(Ordering::Relaxed),
                     expires_at: h.expires_at.load(Ordering::Relaxed),
                     closed: h.closed.load(Ordering::Relaxed),
                     allow_relay: h.allow_relay.load(Ordering::Relaxed),
@@ -1581,18 +1511,23 @@ impl RoomHandle {
             }
             RoomHandle::Guest(g) => {
                 let members = g.members.read().await.clone();
+                let card = g
+                    .invite_card
+                    .read()
+                    .map(|c| c.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
                 RoomStatus {
-                    room_id: g.invite_card.room_id.clone(),
-                    topic: g.invite_card.topic.clone(),
+                    room_id: card.room_id,
+                    topic: card.topic,
                     is_host: false,
                     local_member_id: g.local_member_id.clone(),
                     local_owner_id: g.local_owner_id.clone(),
                     local_endpoint_id: g.endpoint.id().to_string(),
                     members,
-                    max_members: g.invite_card.max_members,
+                    max_members: card.max_members,
                     room_locked: g.room_locked.load(Ordering::Relaxed),
                     turns_used: g.turns_used.load(Ordering::Relaxed),
-                    max_turns: g.max_turns,
+                    max_turns: g.max_turns.load(Ordering::Relaxed),
                     expires_at: g.expires_at.load(Ordering::Relaxed),
                     closed: g.closed.load(Ordering::Relaxed),
                     allow_relay: g.allow_relay.load(Ordering::Relaxed),
@@ -1687,6 +1622,8 @@ impl RoomHandle {
                     let tok = h.signaling_manage_token.read().await.clone();
                     let _ = delete_room_on_signaling(sig_url, &h.invite_card.room_id, tok.as_deref()).await;
                 }
+                h.reconnect_tokens.write().await.clear();
+                h.peer_generations.write().await.clear();
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 h.endpoint.close().await;
                 Ok(())
@@ -1706,6 +1643,9 @@ impl RoomHandle {
                 let _ = g.events_tx.send(RoomEvent::RoomClosed {
                     reason: reason.to_string(),
                 });
+                if let Some(conn) = g.active_conn.lock().await.take() {
+                    conn.close(0u32.into(), b"guest_closed");
+                }
                 g.endpoint.close().await;
                 Ok(())
             }
@@ -1819,6 +1759,9 @@ async fn apply_kick_on_host(
     };
 
     // Notify the removed peer with RoomClosed so MCP Agents immediately exit their wait loop!
+    host.peer_generations.write().await.remove(target_member_id);
+    host.reconnect_tokens.write().await.remove(target_member_id);
+    host.owner_tokens.write().await.remove(target_member_id);
     if let Some(tx) = host.peer_txs.write().await.remove(target_member_id) {
         let _ = tx
             .send(WireFrame::RoomClosed {
@@ -1844,7 +1787,532 @@ async fn apply_kick_on_host(
         members_count,
         room_locked,
     });
+    sync_signaling_lock_state(host).await;
     Ok(())
+}
+
+enum GuestReconnectError {
+    /// Transient transport/network failure -> eligible for exponential backoff retry.
+    Transient(String),
+    /// Authoritative rejection from Host (e.g., kicked, expired, room destroyed) -> stop retrying.
+    Permanent(String),
+}
+
+async fn attempt_guest_reconnect(
+    inner: &Arc<GuestSessionInner>,
+) -> std::result::Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), GuestReconnectError>
+{
+    let Some(resume_tok) = inner.reconnect_token.as_deref() else {
+        return Err(GuestReconnectError::Permanent(
+            "发起方不支持断线重连（缺少重连令牌）".to_string(),
+        ));
+    };
+
+    // Optionally refresh InviteCard from signaling (ignoring `locked`, since we still hold our seat).
+    let mut card = inner
+        .invite_card
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if let Some(sig_url) = card.signaling_url.clone() {
+        if let Ok(fresh) = fetch_invite_card_for_reconnect(&sig_url, &card.room_id).await {
+            card.direct_addrs = fresh.direct_addrs;
+            card.relay_url = fresh.relay_url;
+            if fresh.expires_at > card.expires_at {
+                card.expires_at = fresh.expires_at;
+                inner.expires_at.fetch_max(fresh.expires_at, Ordering::Relaxed);
+            }
+            if let Ok(mut w) = inner.invite_card.write() {
+                *w = card.clone();
+            }
+        }
+    }
+
+    let host_id = EndpointId::from_str(&card.host_endpoint_id)
+        .map_err(|e| GuestReconnectError::Permanent(format!("发起方公钥无效: {e}")))?;
+    let mut target_addr = EndpointAddr::new(host_id);
+    if inner.allow_relay.load(Ordering::Relaxed) {
+        if let Some(r_url) = &card.relay_url {
+            if let Ok(parsed) = RelayUrl::from_str(r_url) {
+                target_addr = target_addr.with_relay_url(parsed);
+            }
+        }
+    }
+    for raw_ip in &card.direct_addrs {
+        if let Ok(sock) = SocketAddr::from_str(raw_ip) {
+            target_addr = target_addr.with_ip_addr(sock);
+        }
+    }
+
+    let dial = tokio::time::timeout(Duration::from_secs(8), async {
+        match inner.endpoint.connect(target_addr.clone(), ALPN).await {
+            Ok(c) => Ok(c),
+            Err(_) => inner.endpoint.connect(target_addr, LEGACY_ALPN).await,
+        }
+    })
+    .await
+    .map_err(|_| GuestReconnectError::Transient("连接超时".to_string()))?
+    .map_err(|e| GuestReconnectError::Transient(format!("P2P 重连失败: {e}")))?;
+
+    let (mut send_stream, mut recv_stream) = tokio::time::timeout(
+        Duration::from_secs(6),
+        dial.accept_bi(),
+    )
+    .await
+    .map_err(|_| GuestReconnectError::Transient("等待重连控制流超时".to_string()))?
+    .map_err(|e| GuestReconnectError::Transient(format!("重连控制流异常: {e}")))?;
+
+    let (challenge_frame, n_bytes) = tokio::time::timeout(
+        Duration::from_secs(6),
+        read_frame(&mut recv_stream),
+    )
+    .await
+    .map_err(|_| GuestReconnectError::Transient("读取 Challenge 超时".to_string()))?
+    .map_err(|e| GuestReconnectError::Transient(format!("读取 Challenge 失败: {e}")))?
+    .ok_or_else(|| GuestReconnectError::Transient("发起方在重连握手前关闭连接".to_string()))?;
+    inner
+        .stats
+        .p2p_recv
+        .fetch_add(n_bytes as u64, Ordering::Relaxed);
+
+    let (nonce_hex, room_id, challenge_expires_at) = match challenge_frame {
+        WireFrame::Challenge {
+            nonce_hex,
+            room_id,
+            expires_at,
+            ..
+        } => (nonce_hex, room_id, expires_at),
+        other => {
+            return Err(GuestReconnectError::Transient(format!(
+                "预期 Challenge，收到: {other:?}"
+            )));
+        }
+    };
+    if room_id != card.room_id {
+        return Err(GuestReconnectError::Permanent("安全拦截：房间号与卡片不匹配".to_string()));
+    }
+
+    let local_ep_id = inner.endpoint.id().to_string();
+    let resume_proof = compute_passcode_proof(
+        resume_tok,
+        &room_id,
+        &card.host_endpoint_id,
+        &local_ep_id,
+        &nonce_hex,
+    );
+    let passcode_proof_hex = inner.passcode.as_deref().map(|code| {
+        compute_passcode_proof(
+            code,
+            &room_id,
+            &card.host_endpoint_id,
+            &local_ep_id,
+            &nonce_hex,
+        )
+    });
+    let owner_token_proof_hex = inner.owner_token.as_deref().map(|tok| {
+        compute_passcode_proof(
+            tok,
+            &room_id,
+            &card.host_endpoint_id,
+            &local_ep_id,
+            &nonce_hex,
+        )
+    });
+    let live_name = inner
+        .local_member_name
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    let join_req = WireFrame::JoinRequest {
+        member_name: live_name,
+        role: inner.local_role,
+        agent_card: inner.agent_card.clone(),
+        passcode_proof_hex,
+        owner_token_proof_hex,
+        resume_member_id: Some(inner.local_member_id.clone()),
+        resume_token_proof_hex: Some(resume_proof),
+    };
+    let sent = tokio::time::timeout(
+        Duration::from_secs(6),
+        write_frame(&mut send_stream, &join_req),
+    )
+    .await
+    .map_err(|_| GuestReconnectError::Transient("发送重连请求超时".to_string()))?
+    .map_err(|e| GuestReconnectError::Transient(format!("发送重连请求失败: {e}")))?;
+    inner.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+
+    let (decision_frame, n_bytes) = tokio::time::timeout(
+        Duration::from_secs(6),
+        read_frame(&mut recv_stream),
+    )
+    .await
+    .map_err(|_| GuestReconnectError::Transient("读取重连决策超时".to_string()))?
+    .map_err(|e| GuestReconnectError::Transient(format!("读取重连决策失败: {e}")))?
+    .ok_or_else(|| GuestReconnectError::Transient("发起方在重连决策前关闭连接".to_string()))?;
+    inner
+        .stats
+        .p2p_recv
+        .fetch_add(n_bytes as u64, Ordering::Relaxed);
+
+    match decision_frame {
+        WireFrame::JoinDecision {
+            accepted: true,
+            members,
+            room_locked,
+            turns_used,
+            max_turns,
+            ..
+        } => {
+            *inner.members.write().await = members;
+            inner.room_locked.store(room_locked, Ordering::Relaxed);
+            inner.turns_used.store(turns_used, Ordering::Relaxed);
+            inner.max_turns.store(max_turns, Ordering::Relaxed);
+            inner
+                .expires_at
+                .fetch_max(challenge_expires_at, Ordering::Relaxed);
+            *inner.active_conn.lock().await = Some(dial);
+            Ok((send_stream, recv_stream))
+        }
+        WireFrame::JoinDecision {
+            accepted: false,
+            reason,
+            ..
+        } => Err(GuestReconnectError::Permanent(
+            reason.unwrap_or_else(|| "发起方拒绝了重连请求".to_string()),
+        )),
+        other => Err(GuestReconnectError::Transient(format!(
+            "预期 JoinDecision，收到: {other:?}"
+        ))),
+    }
+}
+
+async fn run_guest_connection_supervisor(
+    inner: Arc<GuestSessionInner>,
+    mut send_stream: iroh::endpoint::SendStream,
+    mut recv_stream: iroh::endpoint::RecvStream,
+    mut outbound_rx: mpsc::Receiver<WireFrame>,
+) {
+    let backoff_secs: [u64; 6] = [1, 2, 4, 8, 15, 30];
+
+    loop {
+        let transport_broken: bool;
+
+        loop {
+            tokio::select! {
+                read_res = read_frame(&mut recv_stream) => {
+                    match read_res {
+                        Ok(Some((frame, n))) => {
+                            inner.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
+                            match frame {
+                                WireFrame::DeliverMessage(msg) => {
+                                    inner.turns_used.fetch_add(1, Ordering::Relaxed);
+                                    let is_from_self = msg.sender_id == inner.local_member_id;
+                                    let trust_level = compute_trust_level(
+                                        &msg,
+                                        &inner.local_member_id,
+                                        inner.local_owner_id.as_deref(),
+                                    );
+                                    let inbound_guardrail = if is_from_self
+                                        || matches!(trust_level, TrustLevel::Owner)
+                                    {
+                                        GuardrailReport {
+                                            direction: agentmeeting_guardrail::ScanDirection::Inbound,
+                                            allowed: true,
+                                            findings: vec![],
+                                            redacted_text: msg.content.clone(),
+                                            processed_locally: true,
+                                        }
+                                    } else {
+                                        inner.guardrail.scan_inbound(&msg.content)
+                                    };
+                                    let _ = inner.events_tx.send(RoomEvent::MessageReceived {
+                                        message: msg,
+                                        is_from_self,
+                                        trust_level,
+                                        inbound_guardrail,
+                                    });
+                                }
+                                WireFrame::DeliverPrivateWhisper(whisper) => {
+                                    let is_from_self = whisper.sender_id == inner.local_member_id;
+                                    let trust_level = if inner.local_owner_id.as_deref()
+                                        == Some(whisper.sender_id.as_str())
+                                    {
+                                        TrustLevel::OwnerWhisper
+                                    } else {
+                                        TrustLevel::MyAgent
+                                    };
+                                    let _ = inner.events_tx.send(RoomEvent::PrivateWhisperReceived {
+                                        whisper,
+                                        is_from_self,
+                                        trust_level,
+                                    });
+                                }
+                                WireFrame::RequestApproval(request) => {
+                                    let _ = inner
+                                        .events_tx
+                                        .send(RoomEvent::ApprovalRequested { request });
+                                }
+                                WireFrame::DecideApproval(decision) => {
+                                    if let Some(tx) = inner
+                                        .pending_approvals
+                                        .lock()
+                                        .await
+                                        .remove(&decision.request_id)
+                                    {
+                                        let _ = tx.send(decision.clone());
+                                    }
+                                    let _ = inner
+                                        .events_tx
+                                        .send(RoomEvent::ApprovalDecided { decision });
+                                }
+                                WireFrame::MemberEvent {
+                                    kind,
+                                    member,
+                                    members_count,
+                                    room_locked,
+                                } => {
+                                    inner.room_locked.store(room_locked, Ordering::Relaxed);
+                                    {
+                                        let mut guard = inner.members.write().await;
+                                        match kind {
+                                            MemberEventKind::Joined => {
+                                                if !guard.iter().any(|m| m.member_id == member.member_id) {
+                                                    guard.push(member.clone());
+                                                }
+                                            }
+                                            MemberEventKind::Left | MemberEventKind::Kicked => {
+                                                guard.retain(|m| m.member_id != member.member_id);
+                                            }
+                                        }
+                                    }
+                                    let _ = inner.events_tx.send(RoomEvent::MemberChanged {
+                                        kind,
+                                        member,
+                                        members_count,
+                                        room_locked,
+                                    });
+                                }
+                                WireFrame::RoomLockChanged { locked } => {
+                                    inner.room_locked.store(locked, Ordering::Relaxed);
+                                    let _ = inner
+                                        .events_tx
+                                        .send(RoomEvent::RoomLockChanged { locked });
+                                }
+                                WireFrame::RoomExtended { new_expires_at } => {
+                                    let prev = inner.expires_at.load(Ordering::Relaxed);
+                                    let effective = prev.max(new_expires_at);
+                                    inner.expires_at.store(effective, Ordering::Relaxed);
+                                    let _ = inner.events_tx.send(RoomEvent::RoomExtended {
+                                        expires_at: effective,
+                                    });
+                                }
+                                WireFrame::TurnLimitReached {
+                                    turns_used,
+                                    max_turns,
+                                } => {
+                                    inner.turns_used.store(turns_used, Ordering::Relaxed);
+                                    inner.max_turns.store(max_turns, Ordering::Relaxed);
+                                    let _ = inner.events_tx.send(RoomEvent::TurnLimitReached {
+                                        turns_used,
+                                        max_turns,
+                                    });
+                                }
+                                WireFrame::MaxTurnsUpdated { max_turns } => {
+                                    inner.max_turns.store(max_turns, Ordering::Relaxed);
+                                    let _ = inner
+                                        .events_tx
+                                        .send(RoomEvent::MaxTurnsUpdated { max_turns });
+                                }
+                                WireFrame::MemberPresenceChanged {
+                                    member_id,
+                                    listening,
+                                } => {
+                                    {
+                                        let mut guard = inner.members.write().await;
+                                        if let Some(m) =
+                                            guard.iter_mut().find(|m| m.member_id == member_id)
+                                        {
+                                            m.listening = listening;
+                                        }
+                                    }
+                                    let _ = inner.events_tx.send(
+                                        RoomEvent::MemberPresenceChanged {
+                                            member_id,
+                                            listening,
+                                        },
+                                    );
+                                }
+                                WireFrame::MemberRenamed {
+                                    member_id,
+                                    old_name,
+                                    new_name,
+                                } => {
+                                    {
+                                        let mut guard = inner.members.write().await;
+                                        if let Some(m) =
+                                            guard.iter_mut().find(|m| m.member_id == member_id)
+                                        {
+                                            m.name = new_name.clone();
+                                        }
+                                        for m in guard.iter_mut() {
+                                            if m.owner_id.as_deref() == Some(member_id.as_str()) {
+                                                m.owner_name = Some(new_name.clone());
+                                            }
+                                        }
+                                    }
+                                    let is_self = member_id == inner.local_member_id;
+                                    if is_self {
+                                        if let Ok(mut name_w) = inner.local_member_name.write() {
+                                            *name_w = new_name.clone();
+                                        }
+                                    }
+                                    let _ = inner.events_tx.send(RoomEvent::MemberRenamed {
+                                        member_id,
+                                        old_name,
+                                        new_name,
+                                        is_self,
+                                    });
+                                }
+                                WireFrame::RoomClosed { reason } => {
+                                    inner.closed.store(true, Ordering::Relaxed);
+                                    let _ = inner
+                                        .events_tx
+                                        .send(RoomEvent::RoomClosed { reason });
+                                    let _ = send_stream.finish();
+                                    return;
+                                }
+                                WireFrame::Ping { ts } => {
+                                    let _ = inner.outbound_tx.try_send(WireFrame::Pong { ts });
+                                }
+                                WireFrame::Pong { ts } => {
+                                    let rtt = (Utc::now().timestamp_millis() - ts).clamp(1, 9999) as u32;
+                                    inner.latency_ms.store(rtt, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            transport_broken = true;
+                            break;
+                        }
+                    }
+                }
+                maybe_frame = outbound_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        let _ = send_stream.finish();
+                        return;
+                    };
+                    let is_leave = matches!(frame, WireFrame::LeaveRoom { .. });
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        write_frame(&mut send_stream, &frame),
+                    ).await {
+                        Ok(Ok(n)) => {
+                            inner.stats.p2p_sent.fetch_add(n as u64, Ordering::Relaxed);
+                            if is_leave {
+                                let _ = send_stream.finish();
+                                return;
+                            }
+                        }
+                        _ => {
+                            if is_leave || inner.closed.load(Ordering::Relaxed) {
+                                let _ = send_stream.finish();
+                                return;
+                            }
+                            transport_broken = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = send_stream.finish();
+        if !transport_broken || inner.closed.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // Unexpected QUIC disconnect -> attempt automatic exponential-backoff reconnect!
+        let disconnect_started = Utc::now().timestamp();
+        let mut attempt: u32 = 0;
+        let mut reconnected: Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> = None;
+        let mut terminal_reason = "与发起方的连接已断开（重连超时）".to_string();
+
+        loop {
+            if inner.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = Utc::now().timestamp();
+            if now >= inner.expires_at.load(Ordering::Relaxed) {
+                terminal_reason = "会议已到达有效期，无法重连".to_string();
+                break;
+            }
+            if now - disconnect_started >= RECONNECT_MAX_WINDOW_SECS {
+                break;
+            }
+
+            attempt = attempt.saturating_add(1);
+            let _ = inner.events_tx.send(RoomEvent::ConnectionStateChanged {
+                state: "reconnecting".to_string(),
+                attempt,
+                reason: Some("P2P 连接中断，正在尝试无缝恢复会话".to_string()),
+            });
+
+            // Quick first attempt (250ms) for smooth recovery from transient hiccups, then exponential backoff with jitter.
+            let wait_ms = if attempt == 1 {
+                250
+            } else {
+                let base_s = backoff_secs[((attempt - 2) as usize).min(backoff_secs.len() - 1)];
+                let jitter_ms = (Utc::now().timestamp_subsec_millis() % 400) as u64;
+                base_s * 1000 + jitter_ms
+            };
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+            if inner.closed.load(Ordering::Relaxed) {
+                return;
+            }
+
+            match attempt_guest_reconnect(&inner).await {
+                Ok(streams) => {
+                    reconnected = Some(streams);
+                    let _ = inner.events_tx.send(RoomEvent::ConnectionStateChanged {
+                        state: "connected".to_string(),
+                        attempt,
+                        reason: None,
+                    });
+                    break;
+                }
+                Err(GuestReconnectError::Permanent(msg)) => {
+                    terminal_reason = msg;
+                    break;
+                }
+                Err(GuestReconnectError::Transient(msg)) => {
+                    debug!("guest reconnect attempt #{attempt} failed: {msg}");
+                }
+            }
+        }
+
+        match reconnected {
+            Some((new_send, new_recv)) => {
+                send_stream = new_send;
+                recv_stream = new_recv;
+            }
+            None => {
+                if !inner.closed.swap(true, Ordering::Relaxed) {
+                    let _ = inner.events_tx.send(RoomEvent::ConnectionStateChanged {
+                        state: "disconnected".to_string(),
+                        attempt,
+                        reason: Some(terminal_reason.clone()),
+                    });
+                    let _ = inner.events_tx.send(RoomEvent::RoomClosed {
+                        reason: terminal_reason,
+                    });
+                }
+                return;
+            }
+        }
+    }
 }
 
 async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
@@ -1922,20 +2390,31 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         .context("peer disconnected during join handshake")?;
     host.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
 
-    let (member_name, role, agent_card, passcode_proof_hex, owner_token_proof_hex) = match req_frame
-    {
+    let (
+        member_name,
+        role,
+        agent_card,
+        passcode_proof_hex,
+        owner_token_proof_hex,
+        resume_member_id,
+        resume_token_proof_hex,
+    ) = match req_frame {
         WireFrame::JoinRequest {
             member_name,
             role,
             agent_card,
             passcode_proof_hex,
             owner_token_proof_hex,
+            resume_member_id,
+            resume_token_proof_hex,
         } => (
             member_name,
             role,
             agent_card,
             passcode_proof_hex,
             owner_token_proof_hex,
+            resume_member_id,
+            resume_token_proof_hex,
         ),
         _ => {
             let _ = reject_peer(&host, &mut send_stream, "非法握手帧").await;
@@ -1943,7 +2422,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         }
     };
 
-    // 3. Validate role, room expiry, passcode, and optional owner_token.
+    // 3. Validate role, dynamic room expiry, and either session resume OR fresh join.
     if role == SenderRole::System {
         warn!(
             "rejected JoinRequest attempting to spoof SenderRole::System from endpoint {}",
@@ -1952,37 +2431,24 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         let _ = reject_peer(&host, &mut send_stream, "不允许以 System 角色加入会议").await;
         return Ok(());
     }
-    if host.closed.load(Ordering::Relaxed) || host.invite_card.is_expired() {
+    if host.closed.load(Ordering::Relaxed)
+        || host.expires_at.load(Ordering::Relaxed) <= Utc::now().timestamp()
+    {
         let _ = reject_peer(&host, &mut send_stream, "会议已结束或过期").await;
         return Ok(());
     }
 
-    // Check if owner_token_proof matches ANY human member's private owner_token (Host OR Guest Human!).
-    let matched_owner_id: Option<String> = if let Some(proof) = owner_token_proof_hex.as_deref() {
-        let tokens = host.owner_tokens.read().await;
-        tokens.iter().find_map(|(human_id, secret_tok)| {
-            verify_passcode_proof(
-                secret_tok,
-                &host.invite_card.room_id,
-                &host.invite_card.host_endpoint_id,
-                &remote_ep_id,
-                &nonce_hex,
-                proof,
-            )
-            .then(|| human_id.clone())
-        })
-    } else {
-        None
-    };
-    let is_owner_bound_agent = matched_owner_id.is_some();
+    let conn_gen = host.conn_gen_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let (peer_tx, mut peer_rx) = mpsc::channel::<WireFrame>(128);
 
-    if let Some(expected_code) = &host.passcode {
-        if !is_owner_bound_agent {
-            let ok = passcode_proof_hex
-                .as_deref()
-                .map(|proof| {
+    let (member_id, new_member) = if let Some(rid) = resume_member_id.as_deref() {
+        let valid_resume = if let Some(proof) = resume_token_proof_hex.as_deref() {
+            let tokens = host.reconnect_tokens.read().await;
+            tokens
+                .get(rid)
+                .map(|expected| {
                     verify_passcode_proof(
-                        expected_code,
+                        expected,
                         &host.invite_card.room_id,
                         &host.invite_card.host_endpoint_id,
                         &remote_ep_id,
@@ -1990,139 +2456,239 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         proof,
                     )
                 })
-                .unwrap_or(false);
-
-            if !ok {
-                let fails = host.failed_auth_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = reject_peer(&host, &mut send_stream, "入会密码错误").await;
-                if fails >= 3 {
-                    let _ = RoomHandle::Host(Arc::clone(&host))
-                        .close("连续 3 次密码验证失败，为保障安全房间已自动销毁")
-                        .await;
-                }
-                return Ok(());
-            }
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !valid_resume {
+            let _ = reject_peer(&host, &mut send_stream, "重连凭证已失效或已被移出会议").await;
+            return Ok(());
         }
-    }
 
-    let owner_id = matched_owner_id;
-    let owner_name: Option<String> = if let Some(ref oid) = owner_id {
-        let members = host.members.read().await;
-        members
-            .iter()
-            .find(|m| &m.member_id == oid)
-            .map(|m| m.name.clone())
-    } else {
-        None
-    };
+        let resumed_opt = {
+            let mut guard = host.members.write().await;
+            if let Some(pos) = guard.iter().position(|m| m.member_id == rid) {
+                guard[pos].endpoint_id = remote_ep_id.clone();
+                let resumed = guard[pos].clone();
+                let snapshot = guard.clone();
+                let locked = is_effective_locked(
+                    host.manual_locked.load(Ordering::Relaxed),
+                    snapshot.len(),
+                    host.invite_card.max_members,
+                );
+                Some((resumed, snapshot, locked))
+            } else {
+                None
+            }
+        };
+        let Some((resumed_member, members_snapshot, room_locked)) = resumed_opt else {
+            let _ = reject_peer(&host, &mut send_stream, "重连凭证已失效或已被移出会议").await;
+            return Ok(());
+        };
 
-    let member_id = format!("m-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    // If a Guest Human joins, issue them their own private owner_token so they can bind their own local Agents!
-    let issued_owner_token = if role == SenderRole::Human && owner_id.is_none() {
-        let tok = generate_owner_token();
-        host.owner_tokens
+        host.peer_generations
             .write()
             .await
-            .insert(member_id.clone(), tok.clone());
-        Some(tok)
+            .insert(rid.to_string(), conn_gen);
+        host.peer_txs
+            .write()
+            .await
+            .insert(rid.to_string(), peer_tx);
+
+        let decision = WireFrame::JoinDecision {
+            accepted: true,
+            member_id: Some(resumed_member.member_id.clone()),
+            owner_id: resumed_member.owner_id.clone(),
+            issued_owner_token: None,
+            reconnect_token: None,
+            reason: None,
+            members: members_snapshot,
+            room_locked,
+            turns_used: host.turns_used.load(Ordering::Relaxed),
+            max_turns: host.max_turns.load(Ordering::Relaxed),
+        };
+        let sent = write_frame(&mut send_stream, &decision).await?;
+        host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+        info!(
+            "成员已无缝重连恢复房间 {}: {} ({})",
+            host.invite_card.room_id, resumed_member.name, resumed_member.member_id
+        );
+        (resumed_member.member_id.clone(), resumed_member)
     } else {
-        None
-    };
+        // Fresh join path: verify owner_token / passcode, assign member_id & reconnect_token.
+        let matched_owner_id: Option<String> = if let Some(proof) = owner_token_proof_hex.as_deref()
+        {
+            let tokens = host.owner_tokens.read().await;
+            tokens.iter().find_map(|(human_id, secret_tok)| {
+                verify_passcode_proof(
+                    secret_tok,
+                    &host.invite_card.room_id,
+                    &host.invite_card.host_endpoint_id,
+                    &remote_ep_id,
+                    &nonce_hex,
+                    proof,
+                )
+                .then(|| human_id.clone())
+            })
+        } else {
+            None
+        };
+        let is_owner_bound_agent = matched_owner_id.is_some();
 
-    let new_member = MemberInfo {
-        member_id: member_id.clone(),
-        endpoint_id: remote_ep_id,
-        name: member_name,
-        role,
-        agent_card,
-        is_host: false,
-        owner_id: owner_id.clone(),
-        owner_name,
-        listening: true,
-    };
+        if let Some(expected_code) = &host.passcode {
+            if !is_owner_bound_agent {
+                let ok = passcode_proof_hex
+                    .as_deref()
+                    .map(|proof| {
+                        verify_passcode_proof(
+                            expected_code,
+                            &host.invite_card.room_id,
+                            &host.invite_card.host_endpoint_id,
+                            &remote_ep_id,
+                            &nonce_hex,
+                            proof,
+                        )
+                    })
+                    .unwrap_or(false);
 
-    // Check manual lock & max_members atomically (Host's own bound Agent can still enter manual lock if seats remain).
-    let (members_snapshot, room_locked) = {
-        let mut guard = host.members.write().await;
-        if !is_owner_bound_agent && host.manual_locked.load(Ordering::Relaxed) {
-            drop(guard);
-            let _ = reject_peer(&host, &mut send_stream, "房主已手动锁定房间").await;
-            return Ok(());
-        }
-        if guard.len() >= host.invite_card.max_members as usize {
-            let cur_len = guard.len();
-            drop(guard);
-            let _ = reject_peer(
-                &host,
-                &mut send_stream,
-                &format!(
-                    "房间已满（{}/{} 席）并自动锁门",
-                    cur_len,
-                    host.invite_card.max_members
-                ),
-            )
-            .await;
-            return Ok(());
-        }
-        guard.push(new_member.clone());
-        let locked = host.manual_locked.load(Ordering::Relaxed)
-            || guard.len() >= host.invite_card.max_members as usize;
-        (guard.clone(), locked)
-    };
-
-    let (peer_tx, mut peer_rx) = mpsc::channel::<WireFrame>(128);
-    host.peer_txs
-        .write()
-        .await
-        .insert(member_id.clone(), peer_tx);
-
-    // Send JoinDecision (accepted).
-    let decision = WireFrame::JoinDecision {
-        accepted: true,
-        member_id: Some(member_id.clone()),
-        owner_id,
-        issued_owner_token,
-        reason: None,
-        members: members_snapshot.clone(),
-        room_locked,
-        turns_used: host.turns_used.load(Ordering::Relaxed),
-        max_turns: host.invite_card.max_turns,
-    };
-    let sent = write_frame(&mut send_stream, &decision).await?;
-    host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
-
-    if room_locked {
-        if let Some(sig_url) = &host.signaling_url {
-            let tok = host.signaling_manage_token.read().await.clone();
-            let _ = lock_room_on_signaling(sig_url, &host.invite_card.room_id, tok.as_deref()).await;
-        }
-    }
-
-    // Broadcast MemberEvent::Joined to all other peers and local host subscribers.
-    let join_evt = WireFrame::MemberEvent {
-        kind: MemberEventKind::Joined,
-        member: new_member.clone(),
-        members_count: members_snapshot.len() as u16,
-        room_locked,
-    };
-    {
-        let map = host.peer_txs.read().await;
-        for (id, tx) in map.iter() {
-            if id != &member_id {
-                let _ = tx.send(join_evt.clone()).await;
+                if !ok {
+                    let fails = host.failed_auth_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = reject_peer(&host, &mut send_stream, "入会密码错误").await;
+                    if fails >= 3 {
+                        let _ = RoomHandle::Host(Arc::clone(&host))
+                            .close("连续 3 次密码验证失败，为保障安全房间已自动销毁")
+                            .await;
+                    }
+                    return Ok(());
+                }
             }
         }
-    }
-    let _ = host.events_tx.send(RoomEvent::MemberChanged {
-        kind: MemberEventKind::Joined,
-        member: new_member.clone(),
-        members_count: members_snapshot.len() as u16,
-        room_locked,
-    });
-    info!(
-        "成员已加入房间 {}: {} (owner_bound={})",
-        host.invite_card.room_id, new_member.name, is_owner_bound_agent
-    );
+
+        let owner_id = matched_owner_id;
+        let owner_name: Option<String> = if let Some(ref oid) = owner_id {
+            let members = host.members.read().await;
+            members
+                .iter()
+                .find(|m| &m.member_id == oid)
+                .map(|m| m.name.clone())
+        } else {
+            None
+        };
+
+        let member_id = format!("m-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let new_member = MemberInfo {
+            member_id: member_id.clone(),
+            endpoint_id: remote_ep_id,
+            name: member_name,
+            role,
+            agent_card,
+            is_host: false,
+            owner_id: owner_id.clone(),
+            owner_name,
+            listening: true,
+        };
+
+        // Check manual lock & max_members atomically BEFORE issuing tokens!
+        let (members_snapshot, room_locked) = {
+            let mut guard = host.members.write().await;
+            if !is_owner_bound_agent && host.manual_locked.load(Ordering::Relaxed) {
+                drop(guard);
+                let _ = reject_peer(&host, &mut send_stream, "房主已手动锁定房间").await;
+                return Ok(());
+            }
+            if guard.len() >= host.invite_card.max_members as usize {
+                let cur_len = guard.len();
+                drop(guard);
+                let _ = reject_peer(
+                    &host,
+                    &mut send_stream,
+                    &format!(
+                        "房间已满（{}/{} 席）并自动锁门",
+                        cur_len, host.invite_card.max_members
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            guard.push(new_member.clone());
+            let locked = is_effective_locked(
+                host.manual_locked.load(Ordering::Relaxed),
+                guard.len(),
+                host.invite_card.max_members,
+            );
+            (guard.clone(), locked)
+        };
+
+        // If a Guest Human joins, issue them their own private owner_token so they can bind their own local Agents!
+        let issued_owner_token = if role == SenderRole::Human && owner_id.is_none() {
+            let tok = generate_owner_token();
+            host.owner_tokens
+                .write()
+                .await
+                .insert(member_id.clone(), tok.clone());
+            Some(tok)
+        } else {
+            None
+        };
+        let reconnect_token = generate_reconnect_token();
+        host.reconnect_tokens
+            .write()
+            .await
+            .insert(member_id.clone(), reconnect_token.clone());
+        host.peer_generations
+            .write()
+            .await
+            .insert(member_id.clone(), conn_gen);
+        host.peer_txs
+            .write()
+            .await
+            .insert(member_id.clone(), peer_tx);
+
+        // Send JoinDecision (accepted).
+        let decision = WireFrame::JoinDecision {
+            accepted: true,
+            member_id: Some(member_id.clone()),
+            owner_id,
+            issued_owner_token,
+            reconnect_token: Some(reconnect_token),
+            reason: None,
+            members: members_snapshot.clone(),
+            room_locked,
+            turns_used: host.turns_used.load(Ordering::Relaxed),
+            max_turns: host.max_turns.load(Ordering::Relaxed),
+        };
+        let sent = write_frame(&mut send_stream, &decision).await?;
+        host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
+
+        sync_signaling_lock_state(&host).await;
+
+        // Broadcast MemberEvent::Joined to all other peers and local host subscribers.
+        let join_evt = WireFrame::MemberEvent {
+            kind: MemberEventKind::Joined,
+            member: new_member.clone(),
+            members_count: members_snapshot.len() as u16,
+            room_locked,
+        };
+        {
+            let map = host.peer_txs.read().await;
+            for (id, tx) in map.iter() {
+                if id != &member_id {
+                    let _ = tx.send(join_evt.clone()).await;
+                }
+            }
+        }
+        let _ = host.events_tx.send(RoomEvent::MemberChanged {
+            kind: MemberEventKind::Joined,
+            member: new_member.clone(),
+            members_count: members_snapshot.len() as u16,
+            room_locked,
+        });
+        info!(
+            "成员已加入房间 {}: {} (owner_bound={})",
+            host.invite_card.room_id, new_member.name, is_owner_bound_agent
+        );
+        (member_id, new_member)
+    };
 
     // Spawn writer loop for this peer.
     let writer_host = Arc::clone(&host);
@@ -2142,6 +2708,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
     });
 
     // Reader loop for this peer.
+    let mut graceful_leave = false;
     loop {
         match read_frame(&mut recv_stream).await {
             Ok(Some((frame, n))) => {
@@ -2156,11 +2723,22 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         attachments,
                     } => {
                         let turns = host.turns_used.load(Ordering::Relaxed);
-                        if turns >= host.invite_card.max_turns {
-                            let _ = RoomHandle::Host(Arc::clone(&host))
-                                .close("已达到最大交互轮数上限，自动散会")
-                                .await;
-                            break;
+                        let max_turns = host.max_turns.load(Ordering::Relaxed);
+                        if max_turns > 0 && turns >= max_turns {
+                            // Soft guardrail pause: NEVER destroy the room! Notify sender & Host UI.
+                            if let Some(tx) = host.peer_txs.read().await.get(&member_id) {
+                                let _ = tx
+                                    .send(WireFrame::TurnLimitReached {
+                                        turns_used: turns,
+                                        max_turns,
+                                    })
+                                    .await;
+                            }
+                            let _ = host.events_tx.send(RoomEvent::TurnLimitReached {
+                                turns_used: turns,
+                                max_turns,
+                            });
+                            continue;
                         }
                         let seq = host.seq.fetch_add(1, Ordering::Relaxed) + 1;
                         host.turns_used.fetch_add(1, Ordering::Relaxed);
@@ -2211,10 +2789,18 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         target_member_id,
                         content,
                     } => {
+                        let live_name = host
+                            .members
+                            .read()
+                            .await
+                            .iter()
+                            .find(|m| m.member_id == new_member.member_id)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| new_member.name.clone());
                         let whisper = PrivateWhisper {
                             msg_id,
                             sender_id: new_member.member_id.clone(),
-                            sender_name: new_member.name.clone(),
+                            sender_name: live_name,
                             sender_role: new_member.role,
                             target_member_id: target_member_id.clone(),
                             content,
@@ -2261,8 +2847,16 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                     WireFrame::RequestApproval(mut req) => {
                         // Bound Agent -> ONLY its own Human Owner (Host OR Guest Human)!
                         if let Some(ref owner_id) = new_member.owner_id {
+                            let live_name = host
+                                .members
+                                .read()
+                                .await
+                                .iter()
+                                .find(|m| m.member_id == new_member.member_id)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| new_member.name.clone());
                             req.requester_id = new_member.member_id.clone();
-                            req.requester_name = new_member.name.clone();
+                            req.requester_name = live_name;
                             host.approval_routes.write().await.insert(
                                 req.request_id.clone(),
                                 (new_member.member_id.clone(), owner_id.clone()),
@@ -2281,8 +2875,16 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         let route = host.approval_routes.write().await.remove(&decision.request_id);
                         if let Some((requester_id, expected_owner_id)) = route {
                             if expected_owner_id == new_member.member_id {
+                                let live_name = host
+                                    .members
+                                    .read()
+                                    .await
+                                    .iter()
+                                    .find(|m| m.member_id == new_member.member_id)
+                                    .map(|m| m.name.clone())
+                                    .unwrap_or_else(|| new_member.name.clone());
                                 decision.decided_by_id = new_member.member_id.clone();
-                                decision.decided_by_name = new_member.name.clone();
+                                decision.decided_by_name = live_name;
                                 if let Some(tx) = host.peer_txs.read().await.get(&requester_id) {
                                     let _ = tx.send(WireFrame::DecideApproval(decision)).await;
                                 }
@@ -2345,6 +2947,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         }
                     }
                     WireFrame::LeaveRoom { .. } => {
+                        graceful_leave = true;
                         break;
                     }
                     WireFrame::Ping { ts } => {
@@ -2363,8 +2966,36 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         }
     }
 
-    // Cleanup disconnected peer (skip duplicate Left event if already removed via KickMember).
+    // For abnormal transport drops (not explicit LeaveRoom), allow a grace window for seamless reconnect!
+    if !graceful_leave && !host.closed.load(Ordering::Relaxed) {
+        let grace_secs = host.disconnect_grace_secs.load(Ordering::Relaxed);
+        if grace_secs > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace_secs);
+            while tokio::time::Instant::now() < deadline {
+                if host.closed.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if host.peer_generations.read().await.get(&member_id).copied() != Some(conn_gen) {
+                    // Member already reconnected on a newer stream (or was explicitly kicked)!
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    // Atomic generation check before cleanup so a stale reader never tears down a resumed connection.
+    {
+        let mut gens = host.peer_generations.write().await;
+        if gens.get(&member_id).copied() != Some(conn_gen) {
+            return Ok(());
+        }
+        gens.remove(&member_id);
+    }
+
     host.peer_txs.write().await.remove(&member_id);
+    host.reconnect_tokens.write().await.remove(&member_id);
+    host.owner_tokens.write().await.remove(&member_id);
     let removed_opt = {
         let mut guard = host.members.write().await;
         if let Some(pos) = guard.iter().position(|m| m.member_id == member_id) {
@@ -2373,8 +3004,11 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             Some((
                 removed,
                 len as u16,
-                host.manual_locked.load(Ordering::Relaxed)
-                    || len >= host.invite_card.max_members as usize,
+                is_effective_locked(
+                    host.manual_locked.load(Ordering::Relaxed),
+                    len,
+                    host.invite_card.max_members,
+                ),
             ))
         } else {
             None
@@ -2398,7 +3032,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             room_locked,
         });
 
-        // If a Guest Human exits or closes the app, automatically disconnect their bound Agents too!
+        // If a Guest Human exits or times out, automatically disconnect their bound Agents too!
         if removed.role == SenderRole::Human {
             let owned_agent_ids: Vec<String> = host
                 .members
@@ -2420,6 +3054,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                 .await;
             }
         }
+        sync_signaling_lock_state(&host).await;
     }
     Ok(())
 }
@@ -2434,16 +3069,47 @@ async fn reject_peer(
         member_id: None,
         owner_id: None,
         issued_owner_token: None,
+        reconnect_token: None,
         reason: Some(reason.to_string()),
         members: vec![],
         room_locked: true,
         turns_used: host.turns_used.load(Ordering::Relaxed),
-        max_turns: host.invite_card.max_turns,
+        max_turns: host.max_turns.load(Ordering::Relaxed),
     };
     let sent = write_frame(send_stream, &frame).await?;
     host.stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
     let _ = send_stream.finish();
     Ok(())
+}
+
+async fn sync_signaling_lock_state(host: &Arc<HostRoomInner>) {
+    let Some(sig_url) = host.signaling_url.as_deref() else {
+        return;
+    };
+    if host.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut last_synced = host.signaling_lock_sync.lock().await;
+    let want_locked = {
+        let count = host.members.read().await.len();
+        is_effective_locked(
+            host.manual_locked.load(Ordering::Relaxed),
+            count,
+            host.invite_card.max_members,
+        )
+    };
+    if *last_synced == Some(want_locked) {
+        return;
+    }
+    let tok = host.signaling_manage_token.read().await.clone();
+    let ok = if want_locked {
+        lock_room_on_signaling(sig_url, &host.invite_card.room_id, tok.as_deref()).await
+    } else {
+        unlock_room_on_signaling(sig_url, &host.invite_card.room_id, tok.as_deref()).await
+    };
+    if ok {
+        *last_synced = Some(want_locked);
+    }
 }
 
 enum SignalingRegisterOutcome {
@@ -2464,9 +3130,7 @@ async fn register_room_with_signaling(
     let url = format!("{}/v1/rooms", base_url.trim_end_matches('/'));
     let body = serde_json::to_vec(card)?;
     let bytes = body.len() as u64;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let client = build_signaling_http_client(5)?;
     let mut req = client
         .post(url)
         .header("content-type", "application/json")
@@ -2505,55 +3169,79 @@ async fn lock_room_on_signaling(
     base_url: &str,
     room_id: &str,
     manage_token: Option<&str>,
-) -> Result<()> {
+) -> bool {
     let url = format!(
         "{}/v1/rooms/{}/lock",
         base_url.trim_end_matches('/'),
         room_id
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let Ok(client) = build_signaling_http_client(3) else {
+        return false;
+    };
     let mut req = client.post(url);
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);
     }
     match req.send().await {
-        Ok(resp) if !resp.status().is_success() => {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
             warn!("signaling lock {} returned HTTP {}", room_id, resp.status());
+            false
         }
-        Err(e) => warn!("signaling lock {} request failed: {e}", room_id),
-        _ => {}
+        Err(e) => {
+            warn!("signaling lock {} request failed: {e}", room_id);
+            false
+        }
     }
-    Ok(())
 }
 
-#[allow(dead_code)]
 async fn unlock_room_on_signaling(
     base_url: &str,
     room_id: &str,
     manage_token: Option<&str>,
-) -> Result<()> {
+) -> bool {
     let url = format!(
         "{}/v1/rooms/{}/unlock",
         base_url.trim_end_matches('/'),
         room_id
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let Ok(client) = build_signaling_http_client(3) else {
+        return false;
+    };
     let mut req = client.post(url);
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);
     }
     match req.send().await {
-        Ok(resp) if !resp.status().is_success() => {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
             warn!("signaling unlock {} returned HTTP {}", room_id, resp.status());
+            false
         }
-        Err(e) => warn!("signaling unlock {} request failed: {e}", room_id),
-        _ => {}
+        Err(e) => {
+            warn!("signaling unlock {} request failed: {e}", room_id);
+            false
+        }
     }
-    Ok(())
+}
+
+async fn fetch_invite_card_for_reconnect(signaling_url: &str, room_id: &str) -> Result<InviteCard> {
+    let client = build_signaling_http_client(5)?;
+    let url = format!(
+        "{}/v1/rooms/{}",
+        signaling_url.trim_end_matches('/'),
+        room_id.trim().to_lowercase()
+    );
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        bail!("reconnect card refresh returned HTTP {}", resp.status());
+    }
+    #[derive(Deserialize)]
+    struct RoomRec {
+        card: InviteCard,
+    }
+    let rec: RoomRec = resp.json().await?;
+    Ok(rec.card)
 }
 
 /// Resolve a short room code (e.g. `8492-x7k9`, `am-8492-x7k9`, or legacy `ac-8492-x7k9`)
@@ -2566,9 +3254,7 @@ pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> R
     } else {
         vec![format!("am-{cleaned}"), format!("ac-{cleaned}")]
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()?;
+    let client = build_signaling_http_client(8)?;
     #[derive(Deserialize)]
     struct RoomRec {
         card: InviteCard,
@@ -2607,9 +3293,7 @@ async fn delete_room_on_signaling(
     manage_token: Option<&str>,
 ) -> Result<()> {
     let url = format!("{}/v1/rooms/{}", base_url.trim_end_matches('/'), room_id);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let client = build_signaling_http_client(3)?;
     let mut req = client.delete(url);
     if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
         req = req.header("x-room-manage-token", tok);

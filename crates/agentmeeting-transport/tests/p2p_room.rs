@@ -926,3 +926,436 @@ async fn e2e_signaling_conflict_retry_manage_token_and_seat_clamp() {
         "DELETE /v1/rooms must send X-Room-Manage-Token"
     );
 }
+
+#[tokio::test]
+async fn e2e_extended_room_allows_late_join_and_updates_invite_card() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Extend Join Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        ttl_seconds: 2,
+        max_members: 4,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+
+    let initial_exp = host.invite_card().expires_at;
+    let extended_target = chrono::Utc::now().timestamp() + 3600;
+    let new_exp = host
+        .extend_expiry(extended_target)
+        .await
+        .expect("extend expiry");
+    assert!(new_exp > initial_exp);
+    assert_eq!(
+        host.invite_card().expires_at,
+        new_exp,
+        "invite_card() must return live extended expires_at"
+    );
+
+    // Wait past the original 2-second TTL so the initial invite_card would have expired!
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let guest = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Bob".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("late guest must be allowed to join after room extension");
+
+    assert_eq!(guest.invite_card().expires_at, new_exp);
+    guest.close("done").await.expect("guest close");
+    host.close("done").await.expect("host close");
+}
+
+#[tokio::test]
+async fn e2e_full_room_locks_and_member_leave_unlocks_signaling() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let locked = Arc::new(AtomicBool::new(false));
+    let lock_calls = Arc::new(AtomicUsize::new(0));
+    let unlock_calls = Arc::new(AtomicUsize::new(0));
+
+    let l_flag = Arc::clone(&locked);
+    let lc = Arc::clone(&lock_calls);
+    let uc = Arc::clone(&unlock_calls);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            let (status, body) = if first.starts_with("POST /v1/rooms ") {
+                let exp = chrono::Utc::now().timestamp() + 3600;
+                (
+                    "201 Created",
+                    format!(
+                        r#"{{"registered":true,"expires_at":{exp},"max_members":2,"manage_token":"rmt_lock_sync_tok"}}"#
+                    ),
+                )
+            } else if first.contains("/lock ") {
+                assert!(
+                    req.to_ascii_lowercase().contains("x-room-manage-token: rmt_lock_sync_tok"),
+                    "lock must include X-Room-Manage-Token"
+                );
+                l_flag.store(true, Ordering::SeqCst);
+                lc.fetch_add(1, Ordering::SeqCst);
+                ("200 OK", r#"{"locked":true}"#.to_string())
+            } else if first.contains("/unlock ") {
+                assert!(
+                    req.to_ascii_lowercase().contains("x-room-manage-token: rmt_lock_sync_tok"),
+                    "unlock must include X-Room-Manage-Token"
+                );
+                l_flag.store(false, Ordering::SeqCst);
+                uc.fetch_add(1, Ordering::SeqCst);
+                ("200 OK", r#"{"locked":false}"#.to_string())
+            } else if first.starts_with("DELETE /v1/rooms/") {
+                ("200 OK", r#"{"deleted":true}"#.to_string())
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Lock/Unlock Sync Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 2,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        signaling_url: Some(format!("http://{addr}")),
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+
+    // 1. Guest 1 joins -> room hits 2/2 seats -> signaling locks
+    let guest1 = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Bob".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest1 join");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(locked.load(Ordering::SeqCst), "signaling must lock when full");
+    assert_eq!(lock_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Guest 1 leaves gracefully -> seat frees -> signaling MUST unlock!
+    guest1.close("bye").await.expect("guest1 close");
+    for _ in 0..20 {
+        if !locked.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !locked.load(Ordering::SeqCst),
+        "signaling must unlock when member leaves a previously full room"
+    );
+    assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Manual lock & unlock also sync to signaling
+    host.set_manual_lock(true).await.expect("manual lock");
+    assert!(locked.load(Ordering::SeqCst));
+    host.set_manual_lock(false).await.expect("manual unlock");
+    assert!(!locked.load(Ordering::SeqCst));
+
+    // 4. Guest 2 can now join the reopened seat!
+    let guest2 = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Charlie".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Charlie".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest2 must be able to join after seat freed");
+
+    guest2.close("done").await.expect("guest2 close");
+    host.close("done").await.expect("host close");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_turn_limit_pauses_without_destroying_room_and_host_can_unlimit() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Soft Turn Limit Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 4,
+        max_turns: 2,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+    let mut host_rx = host.subscribe_events();
+
+    let guest = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Bob".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest join");
+    let mut guest_rx = guest.subscribe_events();
+
+    // Send 2 messages -> fills max_turns = 2
+    guest
+        .send_message("msg 1".into(), None, None, None, vec![], false, false)
+        .await
+        .expect("msg 1");
+    guest
+        .send_message("msg 2".into(), None, None, None, vec![], false, false)
+        .await
+        .expect("msg 2");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(host.status().await.turns_used, 2);
+
+    // 3rd message hits soft guardrail -> MUST NOT close room! Both sides receive TurnLimitReached.
+    guest
+        .send_message("msg 3 blocked".into(), None, None, None, vec![], false, false)
+        .await
+        .expect("send frame");
+
+    let got_host_limit = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::TurnLimitReached {
+                turns_used,
+                max_turns,
+            }) = host_rx.recv().await
+            {
+                return (turns_used, max_turns);
+            }
+        }
+    })
+    .await
+    .expect("host receives TurnLimitReached");
+    assert_eq!(got_host_limit, (2, 2));
+
+    let got_guest_limit = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::TurnLimitReached {
+                turns_used,
+                max_turns,
+            }) = guest_rx.recv().await
+            {
+                return (turns_used, max_turns);
+            }
+        }
+    })
+    .await
+    .expect("guest receives TurnLimitReached");
+    assert_eq!(got_guest_limit, (2, 2));
+
+    assert!(!host.status().await.closed, "room must stay alive on turn limit");
+    assert!(!guest.status().await.closed, "guest must stay connected on turn limit");
+
+    // Host switches to unlimited (max_turns = 0) -> messages flow again!
+    host.set_max_turns(0).await.expect("set_max_turns(0)");
+    let updated = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::MaxTurnsUpdated { max_turns }) = guest_rx.recv().await {
+                return max_turns;
+            }
+        }
+    })
+    .await
+    .expect("guest receives MaxTurnsUpdated");
+    assert_eq!(updated, 0);
+    assert_eq!(host.invite_card().max_turns, 0);
+    assert_eq!(guest.invite_card().max_turns, 0);
+
+    guest
+        .send_message("msg 3 after unlimit".into(), None, None, None, vec![], false, false)
+        .await
+        .expect("msg 3 after unlimit");
+    let resumed_msg = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived { message, .. }) = host_rx.recv().await {
+                if message.content == "msg 3 after unlimit" {
+                    return message;
+                }
+            }
+        }
+    })
+    .await
+    .expect("host receives message after unlimiting max_turns");
+    assert_eq!(resumed_msg.content, "msg 3 after unlimit");
+
+    guest.close("done").await.expect("guest close");
+    host.close("done").await.expect("host close");
+}
+
+#[tokio::test]
+async fn e2e_guest_abrupt_drop_auto_reconnects_preserving_member_id_and_bound_agent() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Auto Reconnect Test".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 4,
+        require_passcode: true,
+        passcode: Some("654321".to_string()),
+        relay: RelayConfig::Disabled,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+    let mut host_rx = host.subscribe_events();
+
+    let guest_human = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: Some("654321".to_string()),
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary {
+            name: "Bob".to_string(),
+            provider: "human".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest human join");
+    let mut guest_rx = guest_human.subscribe_events();
+    let orig_member_id = guest_human.status().await.local_member_id;
+    let guest_owner_tok = guest_human.owner_token().expect("guest human owner_token");
+
+    // Bind an Agent to Guest Human
+    let guest_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: Some("654321".to_string()),
+        owner_token: Some(guest_owner_tok),
+        member_name: "Bob-Agent".to_string(),
+        role: SenderRole::Agent,
+        agent_card: AgentCardSummary {
+            name: "Bob-Agent".to_string(),
+            provider: "codex".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+        },
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("guest agent join");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(host.status().await.members.len(), 3);
+
+    // Abruptly drop Guest Human's QUIC link (simulating Wi-Fi drop / laptop sleep)
+    guest_human.drop_transport_link_for_test().await;
+
+    // Guest must emit reconnecting -> connected automatically
+    let mut saw_reconnecting = false;
+    let mut saw_connected = false;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(RoomEvent::ConnectionStateChanged { state, .. }) = guest_rx.recv().await {
+                if state == "reconnecting" {
+                    saw_reconnecting = true;
+                } else if state == "connected" {
+                    saw_connected = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("guest must automatically reconnect");
+    assert!(saw_reconnecting && saw_connected);
+
+    // Same member_id preserved, no duplicate seats, bound Agent still alive!
+    assert_eq!(guest_human.status().await.local_member_id, orig_member_id);
+    assert_eq!(host.status().await.members.len(), 3);
+    assert!(
+        !guest_agent.status().await.closed,
+        "bound Agent must NOT be cascade-kicked during transient reconnect"
+    );
+
+    // Messages resume flowing seamlessly after reconnect
+    guest_human
+        .send_message("back online!".into(), None, None, None, vec![], false, false)
+        .await
+        .expect("send after reconnect");
+    let got = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived { message, .. }) = host_rx.recv().await {
+                if message.content == "back online!" {
+                    return message;
+                }
+            }
+        }
+    })
+    .await
+    .expect("host receives post-reconnect message");
+    assert_eq!(got.sender_id, orig_member_id);
+
+    guest_agent.close("done").await.expect("agent close");
+    guest_human.close("done").await.expect("human close");
+    host.close("done").await.expect("host close");
+}

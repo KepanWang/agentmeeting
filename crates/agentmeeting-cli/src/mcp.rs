@@ -626,7 +626,11 @@ fn evaluate_wake(
             }
             None
         }
-        RoomEvent::RoomExtended { .. } | RoomEvent::MemberPresenceChanged { .. } => None,
+        RoomEvent::RoomExtended { .. }
+        | RoomEvent::MemberPresenceChanged { .. }
+        | RoomEvent::MaxTurnsUpdated { .. }
+        | RoomEvent::ConnectionStateChanged { .. } => None,
+        RoomEvent::TurnLimitReached { .. } => Some("turn_limit_reached"),
         RoomEvent::MemberRenamed { is_self, .. } => {
             if *is_self {
                 Some("self_renamed")

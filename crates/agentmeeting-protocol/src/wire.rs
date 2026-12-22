@@ -236,6 +236,8 @@ pub enum WireFrame {
     SendMessage {
         msg_id: String,
         content: String,
+        /// Deprecated & ignored by Host for remote peers (Host always enforces handshake role).
+        /// Retained with `#[serde(default)]` purely for wire compatibility with legacy clients.
         #[serde(default)]
         sender_role_override: Option<SenderRole>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

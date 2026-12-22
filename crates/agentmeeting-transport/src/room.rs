@@ -151,6 +151,21 @@ pub enum SendOutcome {
     },
 }
 
+/// Result of attempting to send a private whisper (scanned locally by offline DLP guardrail).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WhisperOutcome {
+    Sent {
+        delivered: usize,
+        redacted: bool,
+        guardrail: GuardrailReport,
+    },
+    BlockedByLocalGuardrail {
+        guardrail: GuardrailReport,
+        hint: String,
+    },
+}
+
 /// Events pushed to local subscribers (Desktop GUI, CLI, or MCP `meeting_wait`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -304,6 +319,8 @@ pub struct HostRoomInner {
     local_member: MemberInfo,
     guardrail: LocalGuardrail,
     signaling_url: Option<String>,
+    /// Per-room capability token issued by signaling server (strictly host-local, NEVER in InviteCard).
+    signaling_manage_token: RwLock<Option<String>>,
     members: RwLock<Vec<MemberInfo>>,
     peer_txs: RwLock<HashMap<String, mpsc::Sender<WireFrame>>>,
     /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
@@ -351,6 +368,9 @@ pub struct GuestSessionInner {
 impl RoomHandle {
     /// Start a new ephemeral Host-Star meeting room.
     pub async fn start_host(cfg: HostConfig) -> Result<Self> {
+        if cfg.host_role == SenderRole::System {
+            bail!("不允许以 System 角色发起会议");
+        }
         let endpoint = bind_iroh_endpoint(&cfg.relay, vec![ALPN.to_vec(), LEGACY_ALPN.to_vec()]).await?;
         let mut ep_addr = endpoint.addr();
         for _ in 0..20 {
@@ -387,9 +407,9 @@ impl RoomHandle {
         };
         let owner_token = generate_owner_token();
 
-        let invite_card = InviteCard {
+        let mut invite_card = InviteCard {
             version: 1,
-            room_id: room_id.clone(),
+            room_id,
             topic: cfg.topic.clone(),
             host_name: cfg.host_name.clone(),
             host_endpoint_id: host_endpoint_id.clone(),
@@ -401,6 +421,54 @@ impl RoomHandle {
             max_members: cfg.max_members.max(2),
             max_turns: cfg.max_turns.max(1),
         };
+
+        // Best-effort registration with cloud signaling server (strictly NO passcode, owner_token, or messages).
+        // Retry with a fresh room_id on 409 Conflict to guarantee no collision or room overwrite.
+        let mut initial_sig_bytes: u64 = 0;
+        let mut manage_token: Option<String> = None;
+        if let Some(sig_url) = &cfg.signaling_url {
+            for attempt in 0..3 {
+                match register_room_with_signaling(sig_url, &invite_card, cfg.auth_token.as_deref())
+                    .await
+                {
+                    Ok(SignalingRegisterOutcome::Registered {
+                        bytes,
+                        manage_token: tok,
+                        expires_at: srv_exp,
+                        max_members: srv_max_members,
+                    }) => {
+                        initial_sig_bytes = bytes;
+                        manage_token = tok;
+                        if let Some(exp) = srv_exp {
+                            if exp > now {
+                                invite_card.expires_at = invite_card.expires_at.min(exp);
+                            }
+                        }
+                        if let Some(max_m) = srv_max_members {
+                            invite_card.max_members = invite_card.max_members.min(max_m).max(2);
+                        }
+                        break;
+                    }
+                    Ok(SignalingRegisterOutcome::Conflict) if attempt < 2 => {
+                        warn!(
+                            "信令房间号 {} 冲突，正在自动生成新房间号重试 ({}/3)",
+                            invite_card.room_id,
+                            attempt + 1
+                        );
+                        invite_card.room_id = generate_room_id();
+                    }
+                    Ok(SignalingRegisterOutcome::Conflict) => {
+                        warn!("信令房间号连续冲突，已回退为离线 P2P 卡片模式");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("注册云端信令卡片失败（{e}），但 P2P 离线卡片仍可直接直连使用");
+                        break;
+                    }
+                }
+            }
+        }
+        let effective_expires_at = invite_card.expires_at;
 
         let host_member = MemberInfo {
             member_id: format!("m-host-{}", &Uuid::new_v4().simple().to_string()[..6]),
@@ -418,6 +486,11 @@ impl RoomHandle {
         let mut initial_owner_tokens = HashMap::new();
         initial_owner_tokens.insert(host_member.member_id.clone(), owner_token.clone());
 
+        let stats = AtomicStats::new();
+        if initial_sig_bytes > 0 {
+            stats.cloud_sig.fetch_add(initial_sig_bytes, Ordering::Relaxed);
+        }
+
         let inner = Arc::new(HostRoomInner {
             endpoint,
             invite_card: invite_card.clone(),
@@ -427,11 +500,12 @@ impl RoomHandle {
             local_member: host_member.clone(),
             guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
             signaling_url: cfg.signaling_url.clone(),
+            signaling_manage_token: RwLock::new(manage_token),
             members: RwLock::new(vec![host_member]),
             peer_txs: RwLock::new(HashMap::new()),
             approval_routes: RwLock::new(HashMap::new()),
             manual_locked: AtomicBool::new(false),
-            expires_at: AtomicI64::new(expires_at),
+            expires_at: AtomicI64::new(effective_expires_at),
             seq: AtomicU64::new(0),
             turns_used: AtomicU32::new(0),
             failed_auth_attempts: AtomicU32::new(0),
@@ -439,20 +513,9 @@ impl RoomHandle {
             allow_relay: AtomicBool::new(!matches!(cfg.relay, RelayConfig::Disabled)),
             latency_ms: AtomicU32::new(0),
             last_activity_ts: AtomicU64::new(now.max(0) as u64),
-            stats: AtomicStats::new(),
+            stats,
             events_tx,
         });
-
-        // Best-effort registration with cloud signaling server (strictly NO passcode, owner_token, or messages).
-        if let Some(sig_url) = &cfg.signaling_url {
-            if let Ok(bytes) =
-                register_room_with_signaling(sig_url, &invite_card, cfg.auth_token.as_deref()).await
-            {
-                inner.stats.cloud_sig.fetch_add(bytes, Ordering::Relaxed);
-            } else {
-                warn!("注册云端信令卡片失败，但 P2P 离线卡片仍可直接直连使用");
-            }
-        }
 
         // Spawn accept loop.
         let accept_inner = Arc::clone(&inner);
@@ -514,6 +577,9 @@ impl RoomHandle {
 
     /// Join an existing AgentMeeting room via an `InviteCard`.
     pub async fn join_guest(cfg: GuestConfig) -> Result<Self> {
+        if cfg.role == SenderRole::System {
+            bail!("不允许以 System 角色加入会议");
+        }
         if cfg.invite_card.is_expired() {
             bail!("该会议卡片已过期，请向发起方获取新卡片");
         }
@@ -948,6 +1014,14 @@ impl RoomHandle {
         }
     }
 
+    /// Host-only per-room signaling management capability token (NEVER shared with Guests or InviteCard).
+    pub async fn signaling_manage_token(&self) -> Option<String> {
+        match self {
+            RoomHandle::Host(h) => h.signaling_manage_token.read().await.clone(),
+            RoomHandle::Guest(_) => None,
+        }
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<RoomEvent> {
         match self {
             RoomHandle::Host(h) => h.events_tx.subscribe(),
@@ -1073,6 +1147,13 @@ impl RoomHandle {
                 if h.closed.load(Ordering::Relaxed) {
                     bail!("会议已关闭，无法发送消息");
                 }
+                let effective_role = match role_override {
+                    Some(SenderRole::System) => {
+                        bail!("不允许普通消息伪造 System 角色");
+                    }
+                    Some(r) => r,
+                    None => h.local_member.role,
+                };
                 let turns = h.turns_used.load(Ordering::Relaxed);
                 if turns >= h.invite_card.max_turns {
                     bail!(
@@ -1101,7 +1182,7 @@ impl RoomHandle {
                     msg_id: msg_id.clone(),
                     sender_id: h.local_member.member_id.clone(),
                     sender_name,
-                    sender_role: role_override.unwrap_or(h.local_member.role),
+                    sender_role: effective_role,
                     sender_owner_id: None,
                     sender_owner_name: None,
                     mentions: extract_mentions(&final_content),
@@ -1147,13 +1228,49 @@ impl RoomHandle {
         }
     }
 
-    /// Send a private whisper ONLY between Owner and Owner's own bound Agent(s).
+    /// Send a private whisper ONLY between Owner and Owner's own bound Agent(s),
+    /// enforcing local-offline DLP scanning before any bytes leave this machine.
     /// External friends and external Agents NEVER receive private whispers.
     pub async fn send_private_whisper(
         &self,
         content: String,
         target_member_id: Option<String>,
     ) -> Result<usize> {
+        match self
+            .send_private_whisper_checked(content, target_member_id, false, false)
+            .await?
+        {
+            WhisperOutcome::Sent { delivered, .. } => Ok(delivered),
+            WhisperOutcome::BlockedByLocalGuardrail { hint, .. } => bail!("{hint}"),
+        }
+    }
+
+    /// Send a private whisper with structured local-offline DLP outcome (supports opt-in redaction).
+    pub async fn send_private_whisper_checked(
+        &self,
+        content: String,
+        target_member_id: Option<String>,
+        allow_redacted: bool,
+        bypass_guardrail: bool,
+    ) -> Result<WhisperOutcome> {
+        let guardrail = match self {
+            RoomHandle::Host(h) => &h.guardrail,
+            RoomHandle::Guest(g) => &g.guardrail,
+        };
+        let report = guardrail.scan_outbound(&content);
+        let (final_content, was_redacted) = if !report.allowed && !bypass_guardrail {
+            if allow_redacted {
+                (report.redacted_text.clone(), true)
+            } else {
+                return Ok(WhisperOutcome::BlockedByLocalGuardrail {
+                    guardrail: report,
+                    hint: "本机离线安全护栏已拦截私密耳语外发（数据未离开本机）。请先脱敏敏感信息，或使用 allow_redacted=true 自动脱敏发送。".to_string(),
+                });
+            }
+        } else {
+            (content, false)
+        };
+
         let msg_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
 
@@ -1168,7 +1285,7 @@ impl RoomHandle {
                     sender_name: h.local_member.name.clone(),
                     sender_role: h.local_member.role,
                     target_member_id: target_member_id.clone(),
-                    content,
+                    content: final_content,
                     timestamp: now,
                 };
 
@@ -1211,7 +1328,11 @@ impl RoomHandle {
                     trust_level: TrustLevel::OwnerWhisper,
                 });
 
-                Ok(delivered)
+                Ok(WhisperOutcome::Sent {
+                    delivered,
+                    redacted: was_redacted,
+                    guardrail: report,
+                })
             }
             RoomHandle::Guest(g) => {
                 if g.closed.load(Ordering::Relaxed) {
@@ -1225,7 +1346,7 @@ impl RoomHandle {
                     .send(WireFrame::SendPrivateWhisper {
                         msg_id: msg_id.clone(),
                         target_member_id: target_member_id.clone(),
-                        content: content.clone(),
+                        content: final_content.clone(),
                     })
                     .await
                     .context("发送私密耳语失败")?;
@@ -1250,15 +1371,23 @@ impl RoomHandle {
                                 .unwrap_or_default(),
                             sender_role: g.local_role,
                             target_member_id,
-                            content,
+                            content: final_content,
                             timestamp: now,
                         },
                         is_from_self: true,
                         trust_level: TrustLevel::OwnerWhisper,
                     });
-                    return Ok(count);
+                    return Ok(WhisperOutcome::Sent {
+                        delivered: count,
+                        redacted: was_redacted,
+                        guardrail: report,
+                    });
                 }
-                Ok(1)
+                Ok(WhisperOutcome::Sent {
+                    delivered: 1,
+                    redacted: was_redacted,
+                    guardrail: report,
+                })
             }
         }
     }
@@ -1555,7 +1684,8 @@ impl RoomHandle {
                     reason: reason.to_string(),
                 });
                 if let Some(sig_url) = &h.signaling_url {
-                    let _ = delete_room_on_signaling(sig_url, &h.invite_card.room_id).await;
+                    let tok = h.signaling_manage_token.read().await.clone();
+                    let _ = delete_room_on_signaling(sig_url, &h.invite_card.room_id, tok.as_deref()).await;
                 }
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 h.endpoint.close().await;
@@ -1813,7 +1943,15 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         }
     };
 
-    // 3. Validate room expiry, passcode, and optional owner_token.
+    // 3. Validate role, room expiry, passcode, and optional owner_token.
+    if role == SenderRole::System {
+        warn!(
+            "rejected JoinRequest attempting to spoof SenderRole::System from endpoint {}",
+            remote_ep_id
+        );
+        let _ = reject_peer(&host, &mut send_stream, "不允许以 System 角色加入会议").await;
+        return Ok(());
+    }
     if host.closed.load(Ordering::Relaxed) || host.invite_card.is_expired() {
         let _ = reject_peer(&host, &mut send_stream, "会议已结束或过期").await;
         return Ok(());
@@ -1955,7 +2093,8 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
 
     if room_locked {
         if let Some(sig_url) = &host.signaling_url {
-            let _ = lock_room_on_signaling(sig_url, &host.invite_card.room_id).await;
+            let tok = host.signaling_manage_token.read().await.clone();
+            let _ = lock_room_on_signaling(sig_url, &host.invite_card.room_id, tok.as_deref()).await;
         }
     }
 
@@ -2040,12 +2179,22 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                                 })
                         };
 
+                        if let Some(spoofed) = sender_role_override {
+                            if spoofed != new_member.role {
+                                warn!(
+                                    "ignoring spoofed sender_role_override={:?} from remote member {} (authoritative role={:?})",
+                                    spoofed, new_member.member_id, new_member.role
+                                );
+                            }
+                        }
+
                         let msg = ChatMessage {
                             seq,
                             msg_id,
                             sender_id: new_member.member_id.clone(),
                             sender_name: live_name,
-                            sender_role: sender_role_override.unwrap_or(new_member.role),
+                            // Always enforce handshake-authenticated role for remote peers!
+                            sender_role: new_member.role,
                             sender_owner_id: new_member.owner_id.clone(),
                             sender_owner_name: live_owner_name,
                             mentions: extract_mentions(&content),
@@ -2297,11 +2446,21 @@ async fn reject_peer(
     Ok(())
 }
 
+enum SignalingRegisterOutcome {
+    Registered {
+        bytes: u64,
+        manage_token: Option<String>,
+        expires_at: Option<i64>,
+        max_members: Option<u16>,
+    },
+    Conflict,
+}
+
 async fn register_room_with_signaling(
     base_url: &str,
     card: &InviteCard,
     auth_token: Option<&str>,
-) -> Result<u64> {
+) -> Result<SignalingRegisterOutcome> {
     let url = format!("{}/v1/rooms", base_url.trim_end_matches('/'));
     let body = serde_json::to_vec(card)?;
     let bytes = body.len() as u64;
@@ -2316,13 +2475,37 @@ async fn register_room_with_signaling(
         req = req.header("authorization", format!("Bearer {tok}"));
     }
     let resp = req.send().await?;
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Ok(SignalingRegisterOutcome::Conflict);
+    }
     if !resp.status().is_success() {
         bail!("signaling register returned {}", resp.status());
     }
-    Ok(bytes)
+    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    let manage_token = val
+        .get("manage_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let expires_at = val.get("expires_at").and_then(|v| v.as_i64());
+    let max_members = val
+        .get("max_members")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok());
+    Ok(SignalingRegisterOutcome::Registered {
+        bytes,
+        manage_token,
+        expires_at,
+        max_members,
+    })
 }
 
-async fn lock_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
+async fn lock_room_on_signaling(
+    base_url: &str,
+    room_id: &str,
+    manage_token: Option<&str>,
+) -> Result<()> {
     let url = format!(
         "{}/v1/rooms/{}/lock",
         base_url.trim_end_matches('/'),
@@ -2331,7 +2514,45 @@ async fn lock_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let _ = client.post(url).send().await;
+    let mut req = client.post(url);
+    if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("x-room-manage-token", tok);
+    }
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling lock {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling lock {} request failed: {e}", room_id),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+async fn unlock_room_on_signaling(
+    base_url: &str,
+    room_id: &str,
+    manage_token: Option<&str>,
+) -> Result<()> {
+    let url = format!(
+        "{}/v1/rooms/{}/unlock",
+        base_url.trim_end_matches('/'),
+        room_id
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let mut req = client.post(url);
+    if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("x-room-manage-token", tok);
+    }
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling unlock {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling unlock {} request failed: {e}", room_id),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -2380,11 +2601,25 @@ pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> R
     bail!("未找到会议号 {last_room_id}（可能已过期或已散会）")
 }
 
-async fn delete_room_on_signaling(base_url: &str, room_id: &str) -> Result<()> {
+async fn delete_room_on_signaling(
+    base_url: &str,
+    room_id: &str,
+    manage_token: Option<&str>,
+) -> Result<()> {
     let url = format!("{}/v1/rooms/{}", base_url.trim_end_matches('/'), room_id);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let _ = client.delete(url).send().await;
+    let mut req = client.delete(url);
+    if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("x-room-manage-token", tok);
+    }
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling delete {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling delete {} request failed: {e}", room_id),
+        _ => {}
+    }
     Ok(())
 }

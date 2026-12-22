@@ -220,7 +220,7 @@ fn tool_definitions() -> Value {
                     "provider": { "type": "string", "description": "来源工具名（如 codex / workbuddy / openclaw / hermes）", "default": "mcp-agent" },
                     "ttl_mins": { "type": "integer", "description": "会议有效期（分钟，默认 60）", "default": 60 },
                     "max_members": { "type": "integer", "description": "房间人数上限（默认 4 席：双方人类 + 双方 Agent，满员自动锁门）", "default": 4 },
-                    "max_turns": { "type": "integer", "description": "最大交互轮数熔断上限（默认 50）", "default": 50 },
+                    "max_turns": { "type": "integer", "description": "软轮数护栏上限（默认 200；0 表示不限轮数，达到上限仅暂停发言不销毁房间）", "default": 200 },
                     "passcode": { "type": "string", "description": "可选自定义密码；不填则自动生成 6 位随机密码" },
                     "require_passcode": { "type": "boolean", "description": "是否启用入会密码（默认 true）", "default": true }
                 },
@@ -626,7 +626,11 @@ fn evaluate_wake(
             }
             None
         }
-        RoomEvent::RoomExtended { .. } | RoomEvent::MemberPresenceChanged { .. } => None,
+        RoomEvent::RoomExtended { .. }
+        | RoomEvent::MemberPresenceChanged { .. }
+        | RoomEvent::MaxTurnsUpdated { .. }
+        | RoomEvent::ConnectionStateChanged { .. } => None,
+        RoomEvent::TurnLimitReached { .. } => Some("turn_limit_reached"),
         RoomEvent::MemberRenamed { is_self, .. } => {
             if *is_self {
                 Some("self_renamed")
@@ -661,7 +665,7 @@ async fn tool_meeting_create(state: Arc<McpState>, args: Value) -> Result<Value>
     let max_turns = args
         .get("max_turns")
         .and_then(|v| v.as_u64())
-        .unwrap_or(50) as u32;
+        .unwrap_or(200) as u32;
     let passcode = args
         .get("passcode")
         .and_then(|v| v.as_str())

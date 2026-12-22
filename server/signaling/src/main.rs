@@ -677,12 +677,32 @@ struct ClientVersionManifest {
     min_supported_version: String,
     release_notes: String,
     downloads: ClientDownloadLinks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifacts: Option<ClientArtifacts>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClientDownloadLinks {
     macos_arm64: String,
     windows_x64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ClientArtifacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos_arm64: Option<ClientArtifactMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_x64: Option<ClientArtifactMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClientArtifactMeta {
+    url: String,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sig_ed25519: Option<String>,
 }
 
 impl Default for ClientVersionManifest {
@@ -695,6 +715,7 @@ impl Default for ClientVersionManifest {
                 macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_aarch64.dmg".to_string(),
                 windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.1_x64-setup.exe".to_string(),
             },
+            artifacts: None,
         }
     }
 }
@@ -2624,5 +2645,31 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn client_version_manifest_preserves_artifacts_and_stays_legacy_compatible() {
+        let legacy_json = r#"{
+            "latest_version": "0.6.1",
+            "min_supported_version": "0.6.0",
+            "release_notes": "legacy",
+            "downloads": { "macos_arm64": "https://a/b.dmg", "windows_x64": "https://a/b.exe" }
+        }"#;
+        let legacy: ClientVersionManifest = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.artifacts.is_none());
+
+        let with_art = r#"{
+            "latest_version": "0.6.2",
+            "min_supported_version": "0.6.0",
+            "release_notes": "sha256",
+            "downloads": { "macos_arm64": "https://a/b.dmg", "windows_x64": "https://a/b.exe" },
+            "artifacts": {
+                "macos_arm64": { "url": "https://a/b.dmg", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size_bytes": 12345 }
+            }
+        }"#;
+        let parsed: ClientVersionManifest = serde_json::from_str(with_art).unwrap();
+        let out = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(out["artifacts"]["macos_arm64"]["size_bytes"], serde_json::json!(12345));
+        assert!(out["artifacts"].get("windows_x64").is_none());
     }
 }

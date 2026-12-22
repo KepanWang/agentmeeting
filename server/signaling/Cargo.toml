@@ -16,6 +16,7 @@ argon2.workspace = true
 axum.workspace = true
 chrono.workspace = true
 hex.workspace = true
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde.workspace = true
 serde_json.workspace = true

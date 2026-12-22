@@ -1,3 +1,5 @@
+mod mailer;
+
 use agentmeeting_protocol::InviteCard;
 use anyhow::{Context, Result, bail};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
@@ -11,6 +13,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use mailer::{
+    build_reset_password_message, build_verify_email_message, parse_bare_email_address, Mailer,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,6 +103,10 @@ fn hash_session_token(token: &str) -> String {
     hash_secret_token("am-session-v1", token)
 }
 
+fn hash_email_token(token: &str) -> String {
+    hash_secret_token("am-email-tok-v1", token)
+}
+
 fn hash_manage_token(token: &str) -> String {
     hash_secret_token("am-room-manage-v1", token)
 }
@@ -151,7 +160,20 @@ struct StoredUser {
     #[serde(default)]
     password_algo: String, // "argon2id" | "" / "sha256-v1" (legacy auto-upgraded on login)
     tier: String, // "free" | "pro" | "team"
+    #[serde(default)]
+    email_verified_at: Option<i64>,
     created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredEmailToken {
+    user_id: String,
+    email: String,
+    purpose: String, // "verify_email" | "reset_password"
+    created_at: i64,
+    expires_at: i64,
+    #[serde(default)]
+    consumed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +192,7 @@ struct PublicUser {
     tier: String,
     max_meeting_mins: i64,
     max_seats: u16,
+    email_verified: bool,
 }
 
 impl StoredUser {
@@ -182,6 +205,7 @@ impl StoredUser {
             tier: self.tier.clone(),
             max_meeting_mins: ttl_secs / 60,
             max_seats,
+            email_verified: self.email_verified_at.is_some(),
         }
     }
 }
@@ -189,10 +213,15 @@ impl StoredUser {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AuthStore {
     #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
     users_by_email: HashMap<String, StoredUser>,
     /// Hashed sessions: sha256("am-session-v1|" + raw_token) -> StoredSession.
     #[serde(default)]
     sessions_by_hash: HashMap<String, StoredSession>,
+    /// Hashed email verification & password reset tokens: sha256("am-email-tok-v1|" + raw) -> StoredEmailToken.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    email_tokens_by_hash: HashMap<String, StoredEmailToken>,
     /// Legacy plaintext token map (automatically migrated into `sessions_by_hash` on load).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     sessions_by_token: HashMap<String, String>,
@@ -297,10 +326,18 @@ fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
 }
 
 fn rate_limit_rule(method: &Method, path: &str) -> Option<(&'static str, usize, i64)> {
-    if path == "/health" || path == "/" {
+    if path == "/health" || path == "/" || path == "/v1/config" {
         return None;
     }
-    if path == "/v1/auth/login" || path == "/v1/auth/register" {
+    if matches!(
+        path,
+        "/v1/auth/login"
+            | "/v1/auth/register"
+            | "/v1/auth/verify-email"
+            | "/v1/auth/resend-verification"
+            | "/v1/auth/forgot-password"
+            | "/v1/auth/reset-password"
+    ) {
         return Some(("auth", 10, 60));
     }
     if *method == Method::POST && path == "/v1/rooms" {
@@ -372,6 +409,8 @@ struct AppState {
     room_auth_mode: RoomAuthMode,
     rate_limiter: RateLimiter,
     argon2_semaphore: Arc<Semaphore>,
+    mailer: Mailer,
+    public_base_url: String,
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -488,6 +527,8 @@ impl AppState {
         let mut store: AuthStore = load_json_store_or_init(&auth_file, "auth")?;
         let analytics: AnalyticsStore = load_json_store_or_init(&analytics_file, "analytics")?;
 
+        let mut dirty = false;
+
         // Transparently migrate any legacy plaintext sessions_by_token into hashed sessions with TTL.
         if !store.sessions_by_token.is_empty() {
             let now = Utc::now().timestamp();
@@ -506,9 +547,39 @@ impl AppState {
                 }
             }
             info!("migrated {migrated} legacy plaintext sessions (cleared legacy token map)");
+            dirty = true;
+        }
+
+        // One-time schema v2 migration: backfill pre-existing CN users as email-verified
+        // while keeping all newly registered accounts unverified until they confirm via email.
+        if store.schema_version < 2 {
+            let mut backfilled = 0usize;
+            for u in store.users_by_email.values_mut() {
+                if u.email_verified_at.is_none() {
+                    u.email_verified_at = Some(u.created_at);
+                    backfilled += 1;
+                }
+            }
+            store.schema_version = 2;
+            if backfilled > 0 {
+                info!("backfilled {backfilled} existing user(s) as email-verified (schema v2)");
+                dirty = true;
+            }
+        }
+
+        if dirty {
             let json = serde_json::to_string_pretty(&store)?;
             write_json_atomic(&auth_file, &json)?;
         }
+
+        let mailer = Mailer::from_env();
+        let public_base_url = env_prefer(
+            "AGENTMEETING_PUBLIC_BASE_URL",
+            "AGENTCHAT_PUBLIC_BASE_URL",
+        )
+        .unwrap_or_else(|| "https://api.agentmeeting.panketech.com".to_string())
+        .trim_end_matches('/')
+        .to_string();
 
         Ok(Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
@@ -522,7 +593,15 @@ impl AppState {
             room_auth_mode,
             rate_limiter: RateLimiter::default(),
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
+            mailer,
+            public_base_url,
         })
+    }
+
+    #[cfg(test)]
+    fn with_mailer(mut self, mailer: Mailer) -> Self {
+        self.mailer = mailer;
+        self
     }
 
     async fn persist_auth(&self) -> Result<()> {
@@ -741,12 +820,19 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_page))
         .route("/health", get(health))
+        .route("/v1/config", get(public_config))
+        .route("/verify-email", get(verify_email_page))
+        .route("/reset-password", get(reset_password_page))
         .route("/v1/auth/register", post(auth_register))
         .route("/v1/auth/login", post(auth_login))
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/auth/logout-all", post(auth_logout_all))
         .route("/v1/auth/me", get(auth_me))
         .route("/v1/auth/profile", post(auth_update_profile))
+        .route("/v1/auth/verify-email", post(auth_verify_email))
+        .route("/v1/auth/resend-verification", post(auth_resend_verification))
+        .route("/v1/auth/forgot-password", post(auth_forgot_password))
+        .route("/v1/auth/reset-password", post(auth_reset_password))
         .route("/v1/client/version", get(client_version))
         .route("/v1/rooms", post(create_room))
         .route("/v1/rooms/{room_id}", get(get_room).delete(delete_room))
@@ -804,13 +890,17 @@ async fn main() -> Result<()> {
                 cleaner.rate_limiter.evict_stale().await;
             }
 
-            // Evict expired sessions every 15 minutes.
+            // Evict expired sessions and stale email tokens every 15 minutes.
             if tick_count % 60 == 0 {
                 let removed = {
                     let mut auth = cleaner.auth.write().await;
-                    let before = auth.sessions_by_hash.len();
+                    let before_s = auth.sessions_by_hash.len();
                     auth.sessions_by_hash.retain(|_, s| s.expires_at > now);
-                    before.saturating_sub(auth.sessions_by_hash.len())
+                    let before_t = auth.email_tokens_by_hash.len();
+                    auth.email_tokens_by_hash
+                        .retain(|_, t| t.created_at > now - 7 * 86_400);
+                    before_s.saturating_sub(auth.sessions_by_hash.len())
+                        + before_t.saturating_sub(auth.email_tokens_by_hash.len())
                 };
                 if removed > 0 {
                     let _ = cleaner.persist_auth().await;
@@ -845,6 +935,83 @@ async fn health() -> impl IntoResponse {
         "stores_messages": false,
         "stores_passcodes": false
     }))
+}
+
+async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "edition": "cn",
+        "billing_enabled": false,
+        "google_oauth_enabled": false,
+        "email_verification_enabled": true,
+        "mailer_configured": state.mailer.is_configured(),
+        "password_min_len": PASSWORD_MIN_LEN,
+        "tier_limits": {
+            "anonymous": { "ttl_mins": ANON_MAX_TTL_SECS / 60, "max_seats": 4 },
+            "free": { "ttl_mins": FREE_USER_MAX_TTL_SECS / 60, "max_seats": 4 },
+            "pro": { "ttl_mins": PRO_USER_MAX_TTL_SECS / 60, "max_seats": 12 },
+            "team": { "ttl_mins": PRO_USER_MAX_TTL_SECS / 60, "max_seats": 32 }
+        }
+    }))
+}
+
+fn issue_email_token_in_store(
+    store: &mut AuthStore,
+    user_id: &str,
+    email: &str,
+    purpose: &str,
+    ttl_secs: i64,
+    cooldown_secs: i64,
+    daily_limit: usize,
+    now: i64,
+) -> std::result::Result<(String, String), u64> {
+    if cooldown_secs > 0 {
+        if let Some(last_ts) = store
+            .email_tokens_by_hash
+            .values()
+            .filter(|t| t.email == email && t.purpose == purpose)
+            .map(|t| t.created_at)
+            .max()
+        {
+            let elapsed = now - last_ts;
+            if elapsed < cooldown_secs {
+                return Err((cooldown_secs - elapsed).max(1) as u64);
+            }
+        }
+    }
+
+    if daily_limit > 0 {
+        let day_ago = now - 86_400;
+        let recent: Vec<i64> = store
+            .email_tokens_by_hash
+            .values()
+            .filter(|t| t.email == email && t.purpose == purpose && t.created_at > day_ago)
+            .map(|t| t.created_at)
+            .collect();
+        if recent.len() >= daily_limit {
+            let oldest = recent.into_iter().min().unwrap_or(now);
+            return Err((oldest + 86_400 - now).max(60) as u64);
+        }
+    }
+
+    store
+        .email_tokens_by_hash
+        .retain(|_, t| t.created_at > now - 7 * 86_400);
+
+    let prefix = if purpose == "reset_password" { "rst" } else { "emv" };
+    let raw_token = generate_secret_token(prefix);
+    let token_hash = hash_email_token(&raw_token);
+    store.email_tokens_by_hash.insert(
+        token_hash.clone(),
+        StoredEmailToken {
+            user_id: user_id.to_string(),
+            email: email.to_string(),
+            purpose: purpose.to_string(),
+            created_at: now,
+            expires_at: now + ttl_secs,
+            consumed_at: None,
+        },
+    );
+    Ok((raw_token, token_hash))
 }
 
 async fn run_argon2_bounded<F, T>(state: &AppState, f: F) -> Result<T, Response>
@@ -905,7 +1072,7 @@ async fn auth_register(
     Json(req): Json<RegisterReq>,
 ) -> impl IntoResponse {
     let email = req.email.trim().to_lowercase();
-    if email.len() < 4 || email.len() > 254 || !email.contains('@') || !email.contains('.') {
+    if parse_bare_email_address(&email).is_err() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "请输入有效的邮箱地址" })),
@@ -978,9 +1145,11 @@ async fn auth_register(
         password_hash: pw_hash,
         password_algo: "argon2id".to_string(),
         tier: "free".to_string(),
+        email_verified_at: None,
         created_at: now,
     };
 
+    let mut pending_verify_token: Option<(String, String)> = None;
     {
         let mut guard = state.auth.write().await;
         if guard.users_by_email.contains_key(&email) {
@@ -1000,11 +1169,28 @@ async fn auth_register(
                 expires_at: now + SESSION_TTL_SECS,
             },
         );
+        if state.mailer.is_configured() {
+            if let Ok((raw_vtok, vtok_hash)) = issue_email_token_in_store(
+                &mut guard,
+                &user.id,
+                &email,
+                "verify_email",
+                24 * 3600,
+                0,
+                5,
+                now,
+            ) {
+                pending_verify_token = Some((raw_vtok, vtok_hash));
+            }
+        }
     }
     if state.persist_auth().await.is_err() {
         let mut guard = state.auth.write().await;
         guard.users_by_email.remove(&email);
         guard.sessions_by_hash.remove(&token_hash);
+        if let Some((_, ref vtok_hash)) = pending_verify_token {
+            guard.email_tokens_by_hash.remove(vtok_hash);
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "持久化账号失败，请稍后重试" })),
@@ -1013,11 +1199,30 @@ async fn auth_register(
     }
     state.record_registration().await;
 
+    let verification_email_sent = if let Some((raw_vtok, _)) = pending_verify_token {
+        let msg = build_verify_email_message(
+            &state.public_base_url,
+            &user.email,
+            &user.display_name,
+            &raw_vtok,
+        );
+        let mailer = state.mailer.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mailer.send(msg).await {
+                warn!("发送验证邮件失败: {e}");
+            }
+        });
+        true
+    } else {
+        false
+    };
+
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
             "token": token,
             "user": user.to_public(),
+            "verification_email_sent": verification_email_sent,
         })),
     )
         .into_response()
@@ -1079,14 +1284,15 @@ async fn auth_login(
     let pw_plain = req.password;
     let is_argon2 = user.password_algo == "argon2id" || user.password_hash.starts_with("$argon2");
     let stored_hash = user.password_hash.clone();
+    let stored_hash_for_verify = stored_hash.clone();
     let stored_salt = user.salt.clone();
 
     let (verified, upgraded_hash) = match run_argon2_bounded(&state, move || {
         if is_argon2 {
-            (verify_password_argon2(&pw_plain, &stored_hash), None)
+            (verify_password_argon2(&pw_plain, &stored_hash_for_verify), None)
         } else {
             let legacy = legacy_hash_password_sha256(&stored_salt, &pw_plain);
-            if constant_time_str_eq(&legacy, &stored_hash) {
+            if constant_time_str_eq(&legacy, &stored_hash_for_verify) {
                 let next = hash_password_argon2(&pw_plain).ok();
                 (true, next)
             } else {
@@ -1113,15 +1319,29 @@ async fn auth_login(
     let now = Utc::now().timestamp();
     let token = generate_secret_token("act");
     let token_hash = hash_session_token(&token);
-    {
+    let public_user = {
         let mut guard = state.auth.write().await;
-        if let Some(new_hash) = upgraded_hash {
-            if let Some(u) = guard.users_by_email.get_mut(&email) {
-                u.password_hash = new_hash;
-                u.password_algo = "argon2id".to_string();
-                u.salt.clear();
-            }
+        // TOCTOU guard: reject login if password changed while Argon2id ran outside the write lock!
+        let Some(live_user) = guard.users_by_email.get_mut(&email) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
+            )
+                .into_response();
+        };
+        if live_user.password_hash != stored_hash {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "邮箱未注册或密码错误" })),
+            )
+                .into_response();
         }
+        if let Some(new_hash) = upgraded_hash {
+            live_user.password_hash = new_hash;
+            live_user.password_algo = "argon2id".to_string();
+            live_user.salt.clear();
+        }
+        let pub_u = live_user.to_public();
         guard.sessions_by_hash.insert(
             token_hash.clone(),
             StoredSession {
@@ -1131,7 +1351,8 @@ async fn auth_login(
                 expires_at: now + SESSION_TTL_SECS,
             },
         );
-    }
+        pub_u
+    };
     if state.persist_auth().await.is_err() {
         let mut guard = state.auth.write().await;
         guard.sessions_by_hash.remove(&token_hash);
@@ -1147,7 +1368,7 @@ async fn auth_login(
         StatusCode::OK,
         Json(serde_json::json!({
             "token": token,
-            "user": user.to_public(),
+            "user": public_user,
         })),
     )
         .into_response()
@@ -1211,6 +1432,592 @@ async fn auth_logout_all(State(state): State<AppState>, headers: HeaderMap) -> i
         Json(serde_json::json!({ "ok": true, "revoked_sessions": revoked })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyEmailReq {
+    token: String,
+}
+
+async fn auth_verify_email(
+    State(state): State<AppState>,
+    Json(req): Json<VerifyEmailReq>,
+) -> impl IntoResponse {
+    let raw = req.token.trim();
+    if raw.len() < 16 || raw.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "验证链接无效或已过期" })),
+        )
+            .into_response();
+    }
+    let tok_hash = hash_email_token(raw);
+    let now = Utc::now().timestamp();
+
+    let (target_email, prev_verified_at, consumed_hashes, verified_user) = {
+        let mut guard = state.auth.write().await;
+        let Some(tok_rec) = guard.email_tokens_by_hash.get(&tok_hash).cloned() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "验证链接无效或已过期" })),
+            )
+                .into_response();
+        };
+        if tok_rec.purpose != "verify_email"
+            || tok_rec.consumed_at.is_some()
+            || tok_rec.expires_at <= now
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "验证链接无效或已过期" })),
+            )
+                .into_response();
+        }
+        let Some(u_check) = guard.users_by_email.get(&tok_rec.email) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "账号不存在" })),
+            )
+                .into_response();
+        };
+        if u_check.id != tok_rec.user_id {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "验证链接无效" })),
+            )
+                .into_response();
+        }
+        let mut flipped_hashes = Vec::new();
+        for (h, t) in guard.email_tokens_by_hash.iter_mut() {
+            if t.email == tok_rec.email && t.purpose == "verify_email" && t.consumed_at.is_none() {
+                t.consumed_at = Some(now);
+                flipped_hashes.push(h.clone());
+            }
+        }
+        let u = guard
+            .users_by_email
+            .get_mut(&tok_rec.email)
+            .expect("verified user exists");
+        let prev_ver = u.email_verified_at;
+        if u.email_verified_at.is_none() {
+            u.email_verified_at = Some(now);
+        }
+        (tok_rec.email, prev_ver, flipped_hashes, u.clone())
+    };
+
+    if state.persist_auth().await.is_err() {
+        // Surgical per-user rollback so unrelated concurrent mutations are NEVER clobbered!
+        let mut guard = state.auth.write().await;
+        if let Some(u) = guard.users_by_email.get_mut(&target_email) {
+            u.email_verified_at = prev_verified_at;
+        }
+        for h in consumed_hashes {
+            if let Some(t) = guard.email_tokens_by_hash.get_mut(&h) {
+                t.consumed_at = None;
+            }
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "保存邮箱验证状态失败，请重试" })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "user": verified_user.to_public(),
+        })),
+    )
+        .into_response()
+}
+
+async fn auth_resend_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((user, _)) = state.user_from_headers(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未登录或登录已失效" })),
+        )
+            .into_response();
+    };
+    if user.email_verified_at.is_some() {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "already_verified": true })),
+        )
+            .into_response();
+    }
+    if !state.mailer.is_configured() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "服务端尚未配置邮件发送通道，请联系管理员" })),
+        )
+            .into_response();
+    }
+
+    let now = Utc::now().timestamp();
+    let (raw_token, tok_hash) = {
+        let mut guard = state.auth.write().await;
+        // Re-check verification status under write lock to avoid race with concurrent verification.
+        if guard
+            .users_by_email
+            .get(&user.email)
+            .is_some_and(|u| u.email_verified_at.is_some())
+        {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "already_verified": true })),
+            )
+                .into_response();
+        }
+        match issue_email_token_in_store(
+            &mut guard,
+            &user.id,
+            &user.email,
+            "verify_email",
+            24 * 3600,
+            60,
+            5,
+            now,
+        ) {
+            Ok(pair) => pair,
+            Err(retry_after) => {
+                return rate_limited_response("发送验证邮件过于频繁，请稍后再试", retry_after);
+            }
+        }
+    };
+    if state.persist_auth().await.is_err() {
+        state.auth.write().await.email_tokens_by_hash.remove(&tok_hash);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "持久化验证令牌失败，请重试" })),
+        )
+            .into_response();
+    }
+
+    let msg = build_verify_email_message(
+        &state.public_base_url,
+        &user.email,
+        &user.display_name,
+        &raw_token,
+    );
+    let mailer = state.mailer.clone();
+    tokio::spawn(async move {
+        if let Err(e) = mailer.send(msg).await {
+            warn!("重发验证邮件失败: {e}");
+        }
+    });
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "sent": true })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgotPasswordReq {
+    email: String,
+}
+
+async fn auth_forgot_password(
+    State(state): State<AppState>,
+    Json(req): Json<ForgotPasswordReq>,
+) -> impl IntoResponse {
+    let email = req.email.trim().to_lowercase();
+    let generic_ok = (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "message": "如果该邮箱已注册，我们已发送密码重置链接，请注意查收。"
+        })),
+    )
+        .into_response();
+
+    if parse_bare_email_address(&email).is_err() || !state.mailer.is_configured() {
+        return generic_ok;
+    }
+
+    let now = Utc::now().timestamp();
+    let issued: Option<(StoredUser, String, String)> = {
+        let mut guard = state.auth.write().await;
+        if let Some(user) = guard.users_by_email.get(&email).cloned() {
+            match issue_email_token_in_store(
+                &mut guard,
+                &user.id,
+                &user.email,
+                "reset_password",
+                3600,
+                60,
+                5,
+                now,
+            ) {
+                Ok((raw, hash)) => Some((user, raw, hash)),
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((user, raw_token, tok_hash)) = issued {
+        if state.persist_auth().await.is_err() {
+            state.auth.write().await.email_tokens_by_hash.remove(&tok_hash);
+            return generic_ok;
+        }
+        let msg = build_reset_password_message(
+            &state.public_base_url,
+            &user.email,
+            &user.display_name,
+            &raw_token,
+        );
+        let mailer = state.mailer.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mailer.send(msg).await {
+                warn!("发送密码重置邮件失败: {e}");
+            }
+        });
+    }
+
+    generic_ok
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetPasswordReq {
+    token: String,
+    new_password: String,
+}
+
+async fn auth_reset_password(
+    State(state): State<AppState>,
+    Json(req): Json<ResetPasswordReq>,
+) -> impl IntoResponse {
+    let raw = req.token.trim();
+    if raw.len() < 16 || raw.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "重置密码链接无效或已过期" })),
+        )
+            .into_response();
+    }
+    let pw_chars = req.new_password.chars().count();
+    if pw_chars < PASSWORD_MIN_LEN
+        || pw_chars > PASSWORD_MAX_LEN
+        || req.new_password.len() > PASSWORD_MAX_BYTES
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("新密码长度需在 {PASSWORD_MIN_LEN}~{PASSWORD_MAX_LEN} 位之间")
+            })),
+        )
+            .into_response();
+    }
+
+    let tok_hash = hash_email_token(raw);
+    let now = Utc::now().timestamp();
+    // 1. Verify token exists & valid before running Argon2id.
+    {
+        let guard = state.auth.read().await;
+        let valid = guard.email_tokens_by_hash.get(&tok_hash).is_some_and(|t| {
+            t.purpose == "reset_password" && t.consumed_at.is_none() && t.expires_at > now
+        });
+        if !valid {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "重置密码链接无效或已过期" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Hash new password OUTSIDE auth write lock.
+    let new_pw = req.new_password;
+    let next_hash = match run_argon2_bounded(&state, move || hash_password_argon2(&new_pw)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(_)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "重置密码失败，请稍后重试" })),
+            )
+                .into_response();
+        }
+        Err(resp) => return resp,
+    };
+
+    struct ResetRollback {
+        email: String,
+        prev_password_hash: String,
+        prev_password_algo: String,
+        prev_salt: String,
+        prev_verified_at: Option<i64>,
+        consumed_hashes: Vec<String>,
+        removed_sessions: Vec<(String, StoredSession)>,
+    }
+
+    let now2 = Utc::now().timestamp();
+    let rollback = {
+        let mut guard = state.auth.write().await;
+        let Some(tok_rec) = guard.email_tokens_by_hash.get(&tok_hash).cloned() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "重置密码链接无效或已过期" })),
+            )
+                .into_response();
+        };
+        if tok_rec.purpose != "reset_password"
+            || tok_rec.consumed_at.is_some()
+            || tok_rec.expires_at <= now2
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "重置密码链接无效或已过期" })),
+            )
+                .into_response();
+        }
+        let Some(u_check) = guard.users_by_email.get(&tok_rec.email) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "账号不存在" })),
+            )
+                .into_response();
+        };
+        if u_check.id != tok_rec.user_id {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "重置密码链接无效" })),
+            )
+                .into_response();
+        }
+        let mut consumed_hashes = Vec::new();
+        for (h, t) in guard.email_tokens_by_hash.iter_mut() {
+            if t.email == tok_rec.email
+                && (t.purpose == "reset_password" || t.purpose == "verify_email")
+                && t.consumed_at.is_none()
+            {
+                t.consumed_at = Some(now2);
+                consumed_hashes.push(h.clone());
+            }
+        }
+        let (uid, prev_password_hash, prev_password_algo, prev_salt, prev_verified_at) = {
+            let u = guard
+                .users_by_email
+                .get_mut(&tok_rec.email)
+                .expect("user exists");
+            let prev = (
+                u.id.clone(),
+                u.password_hash.clone(),
+                u.password_algo.clone(),
+                u.salt.clone(),
+                u.email_verified_at,
+            );
+            u.password_hash = next_hash;
+            u.password_algo = "argon2id".to_string();
+            u.salt.clear();
+            if u.email_verified_at.is_none() {
+                u.email_verified_at = Some(now2);
+            }
+            prev
+        };
+        let sess_keys: Vec<String> = guard
+            .sessions_by_hash
+            .iter()
+            .filter(|(_, s)| s.user_id == uid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let removed_sessions: Vec<(String, StoredSession)> = sess_keys
+            .into_iter()
+            .filter_map(|k| guard.sessions_by_hash.remove(&k).map(|v| (k, v)))
+            .collect();
+        ResetRollback {
+            email: tok_rec.email,
+            prev_password_hash,
+            prev_password_algo,
+            prev_salt,
+            prev_verified_at,
+            consumed_hashes,
+            removed_sessions,
+        }
+    };
+
+    if state.persist_auth().await.is_err() {
+        // Surgical per-user rollback so unrelated concurrent mutations are NEVER clobbered!
+        let mut guard = state.auth.write().await;
+        if let Some(u) = guard.users_by_email.get_mut(&rollback.email) {
+            u.password_hash = rollback.prev_password_hash;
+            u.password_algo = rollback.prev_password_algo;
+            u.salt = rollback.prev_salt;
+            u.email_verified_at = rollback.prev_verified_at;
+        }
+        for h in rollback.consumed_hashes {
+            if let Some(t) = guard.email_tokens_by_hash.get_mut(&h) {
+                t.consumed_at = None;
+            }
+        }
+        for (k, v) in rollback.removed_sessions {
+            guard.sessions_by_hash.insert(k, v);
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "保存新密码失败，请重试" })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "message": "密码已重置，所有旧设备已退出登录，请使用新密码重新登录。"
+        })),
+    )
+        .into_response()
+}
+
+fn sensitive_html_response(html: String) -> Response {
+    let mut resp = Html(html).into_response();
+    let headers = resp.headers_mut();
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    resp
+}
+
+async fn verify_email_page() -> Response {
+    sensitive_html_response(
+        r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="referrer" content="no-referrer"/>
+<title>验证邮箱 — AgentMeeting</title>
+<style>
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:64px 16px; display:flex; justify-content:center; }
+  .card { max-width:440px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:16px; padding:28px; text-align:center; }
+  .btn { margin-top:18px; display:inline-block; background:#10b981; color:#04130d; font-weight:600; border:none; border-radius:10px; padding:11px 22px; font-size:14px; cursor:pointer; }
+  .msg { margin-top:14px; font-size:14px; line-height:1.6; color:#9ca3af; }
+  .ok { color:#6ee7b7; } .err { color:#fda4af; }
+</style></head>
+<body><main class="card">
+  <h2 style="margin:0 0 8px">验证 AgentMeeting 邮箱</h2>
+  <p id="status" class="msg">请点击下方按钮完成邮箱验证（防止邮件安全扫描器误触发）。</p>
+  <button id="btn" class="btn" onclick="doVerify()">确认验证邮箱</button>
+</main>
+<script>
+  const tok = new URLSearchParams(window.location.search).get('token') || '';
+  if (tok && window.history && window.history.replaceState) {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+  if (!tok) {
+    document.getElementById('status').textContent = '链接缺少验证令牌，请在客户端重新发送验证邮件。';
+    document.getElementById('status').className = 'msg err';
+    document.getElementById('btn').style.display = 'none';
+  }
+  async function doVerify() {
+    const btn = document.getElementById('btn');
+    const st = document.getElementById('status');
+    btn.disabled = true;
+    st.textContent = '正在验证中...';
+    try {
+      const r = await fetch('/v1/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tok })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        st.textContent = '✅ 邮箱验证成功！现在可以返回 AgentMeeting 客户端继续使用。';
+        st.className = 'msg ok';
+        btn.style.display = 'none';
+      } else {
+        st.textContent = '❌ ' + (d.error || '验证失败，链接可能已过期');
+        st.className = 'msg err';
+        btn.disabled = false;
+      }
+    } catch (e) {
+      st.textContent = '❌ 网络异常，请稍后重试。';
+      st.className = 'msg err';
+      btn.disabled = false;
+    }
+  }
+</script></body></html>"#
+            .to_string(),
+    )
+}
+
+async fn reset_password_page() -> Response {
+    sensitive_html_response(
+        r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="referrer" content="no-referrer"/>
+<title>重置密码 — AgentMeeting</title>
+<style>
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0b0f17; color:#e6edf3; margin:0; padding:64px 16px; display:flex; justify-content:center; }
+  .card { max-width:440px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:16px; padding:28px; }
+  input { width:100%; box-sizing:border-box; margin-top:10px; padding:11px 12px; border-radius:10px; border:1px solid #374151; background:#090d14; color:#e6edf3; font-size:14px; }
+  .btn { width:100%; margin-top:16px; background:#10b981; color:#04130d; font-weight:600; border:none; border-radius:10px; padding:11px 18px; font-size:14px; cursor:pointer; }
+  .msg { margin-top:14px; font-size:13px; line-height:1.6; color:#9ca3af; }
+  .ok { color:#6ee7b7; } .err { color:#fda4af; }
+</style></head>
+<body><main class="card">
+  <h2 style="margin:0 0 6px">重置 AgentMeeting 密码</h2>
+  <p style="margin:0 0 14px;font-size:13px;color:#9ca3af">新密码需至少 8 位字符。重置后所有旧设备将自动退出。</p>
+  <form id="form" onsubmit="doReset(event)">
+    <input id="pw1" type="password" required minlength="8" maxlength="128" placeholder="请输入新密码（至少 8 位）"/>
+    <input id="pw2" type="password" required minlength="8" maxlength="128" placeholder="再次确认新密码"/>
+    <button id="btn" class="btn" type="submit">确认重置密码</button>
+  </form>
+  <p id="status" class="msg"></p>
+</main>
+<script>
+  const tok = new URLSearchParams(window.location.search).get('token') || '';
+  if (tok && window.history && window.history.replaceState) {
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+  if (!tok) {
+    document.getElementById('form').style.display = 'none';
+    document.getElementById('status').textContent = '重置链接缺少令牌，请重新发起忘记密码。';
+    document.getElementById('status').className = 'msg err';
+  }
+  async function doReset(ev) {
+    ev.preventDefault();
+    const pw1 = document.getElementById('pw1').value;
+    const pw2 = document.getElementById('pw2').value;
+    const st = document.getElementById('status');
+    const btn = document.getElementById('btn');
+    if (pw1 !== pw2) {
+      st.textContent = '两次输入的密码不一致。';
+      st.className = 'msg err';
+      return;
+    }
+    btn.disabled = true;
+    st.textContent = '正在重置...';
+    st.className = 'msg';
+    try {
+      const r = await fetch('/v1/auth/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tok, new_password: pw1 })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        document.getElementById('form').style.display = 'none';
+        st.textContent = '✅ ' + (d.message || '密码重置成功，请返回客户端使用新密码登录。');
+        st.className = 'msg ok';
+      } else {
+        st.textContent = '❌ ' + (d.error || '重置失败，链接可能已过期');
+        st.className = 'msg err';
+        btn.disabled = false;
+      }
+    } catch (e) {
+      st.textContent = '❌ 网络异常，请稍后重试。';
+      st.className = 'msg err';
+      btn.disabled = false;
+    }
+  }
+</script></body></html>"#
+            .to_string(),
+    )
 }
 
 async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -1904,6 +2711,7 @@ mod tests {
                 password_hash: "h1".to_string(),
                 password_algo: "argon2id".to_string(),
                 tier: "free".to_string(),
+                email_verified_at: Some(1_700_000_000),
                 created_at: 1_700_000_000,
             },
         );
@@ -2072,6 +2880,7 @@ mod tests {
                 password_hash: legacy_hash_password_sha256("s_old", "old123"),
                 password_algo: String::new(),
                 tier: "free".into(),
+                email_verified_at: None,
                 created_at: 1_700_000_000,
             },
         );
@@ -2409,6 +3218,7 @@ mod tests {
                     password_hash: "$argon2id$dummy".into(),
                     password_algo: "argon2id".into(),
                     tier: "pro".into(),
+                    email_verified_at: Some(now),
                     created_at: now,
                 },
             );
@@ -2422,6 +3232,7 @@ mod tests {
                     password_hash: "$argon2id$dummy".into(),
                     password_algo: "argon2id".into(),
                     tier: "team".into(),
+                    email_verified_at: Some(now),
                     created_at: now,
                 },
             );
@@ -2671,5 +3482,436 @@ mod tests {
         let out = serde_json::to_value(&parsed).unwrap();
         assert_eq!(out["artifacts"]["macos_arm64"]["size_bytes"], serde_json::json!(12345));
         assert!(out["artifacts"].get("windows_x64").is_none());
+    }
+
+    #[tokio::test]
+    async fn cn_email_verification_legacy_backfill_resend_cooldown_and_password_reset_flow() {
+        let tmp = TempDirGuard::new("am-sig-email-verify");
+        let auth_file = tmp.0.join("auth_store.json");
+        let analytics_file = tmp.0.join("analytics_store.json");
+
+        // 1. Seed a legacy schema v0 store with an existing free user (email_verified_at = None)
+        let mut legacy = AuthStore::default();
+        assert_eq!(legacy.schema_version, 0);
+        legacy.users_by_email.insert(
+            "olduser@example.com".to_string(),
+            StoredUser {
+                id: "u_old".to_string(),
+                email: "olduser@example.com".to_string(),
+                display_name: "Old User".to_string(),
+                salt: String::new(),
+                password_hash: hash_password_argon2("OldStrongPass1!").unwrap(),
+                password_algo: "argon2id".to_string(),
+                tier: "free".to_string(),
+                email_verified_at: None,
+                created_at: 1_700_000_123,
+            },
+        );
+        write_json_atomic(&auth_file, &serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let (mailer, outbox) = Mailer::in_memory();
+        let state = AppState::load(
+            auth_file.clone(),
+            analytics_file,
+            None,
+            RoomAuthMode::Enforce,
+        )
+        .unwrap()
+        .with_mailer(mailer);
+
+        // Pre-existing CN user MUST be backfilled as email_verified_at = Some(created_at)!
+        {
+            let g = state.auth.read().await;
+            assert_eq!(g.schema_version, 2);
+            let old = &g.users_by_email["olduser@example.com"];
+            assert_eq!(old.email_verified_at, Some(1_700_000_123));
+            assert!(old.to_public().email_verified);
+        }
+
+        // 2. Newly registered user starts UNVERIFIED and receives verification email
+        let reg_resp = auth_register(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(RegisterReq {
+                email: "newuser@example.com".to_string(),
+                password: "NewUserPass123!".to_string(),
+                display_name: Some("New User".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let reg_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reg_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        let tok = reg_body["token"].as_str().unwrap().to_string();
+        assert_eq!(reg_body["user"]["email_verified"], serde_json::json!(false));
+        assert_eq!(reg_body["verification_email_sent"], serde_json::json!(true));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let emails = outbox.lock().await.clone();
+        assert_eq!(emails.len(), 1);
+        let verify_tok = emails[0]
+            .text
+            .split("/verify-email?token=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(verify_tok.starts_with("emv_"));
+
+        // 3. Immediate resend hits 60s cooldown (429 Too Many Requests)
+        let mut auth_h = HeaderMap::new();
+        auth_h.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
+        let resend_resp = auth_resend_verification(State(state.clone()), auth_h.clone())
+            .await
+            .into_response();
+        assert_eq!(resend_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 4. GET /verify-email serves HTML with security headers + URL token scrub and does NOT consume token
+        let page = verify_email_page().await;
+        assert_eq!(page.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(page.headers().get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(page.headers().get("x-frame-options").unwrap(), "DENY");
+        let page_bytes = axum::body::to_bytes(page.into_body(), 64 * 1024).await.unwrap();
+        let page_html = String::from_utf8_lossy(&page_bytes);
+        assert!(page_html.contains("/v1/auth/verify-email"));
+        assert!(page_html.contains("replaceState"));
+
+        // 4b. Cross-purpose rejection: verify_email token MUST be rejected on /v1/auth/reset-password!
+        assert_eq!(
+            auth_reset_password(
+                State(state.clone()),
+                Json(ResetPasswordReq {
+                    token: verify_tok.clone(),
+                    new_password: "WrongPurpose99!".to_string(),
+                }),
+            )
+            .await
+            .into_response()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 5. POST /v1/auth/verify-email marks verified and burns token (replay fails)
+        let ver_resp = auth_verify_email(
+            State(state.clone()),
+            Json(VerifyEmailReq {
+                token: verify_tok.clone(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(ver_resp.status(), StatusCode::OK);
+        let ver_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ver_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ver_body["user"]["email_verified"], serde_json::json!(true));
+
+        let replay_resp = auth_verify_email(
+            State(state.clone()),
+            Json(VerifyEmailReq { token: verify_tok }),
+        )
+        .await
+        .into_response();
+        assert_eq!(replay_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Forgot password returns generic 200 for unknown & known emails, sends reset token,
+        // and POST /v1/auth/reset-password updates password & revokes ALL sessions!
+        let forgot_unknown = auth_forgot_password(
+            State(state.clone()),
+            Json(ForgotPasswordReq {
+                email: "ghost@example.com".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(forgot_unknown.status(), StatusCode::OK);
+
+        let forgot_known = auth_forgot_password(
+            State(state.clone()),
+            Json(ForgotPasswordReq {
+                email: "newuser@example.com".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(forgot_known.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let emails2 = outbox.lock().await.clone();
+        assert_eq!(emails2.len(), 2);
+        let reset_tok = emails2[1]
+            .text
+            .split("/reset-password?token=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(reset_tok.starts_with("rst_"));
+
+        let reset_resp = auth_reset_password(
+            State(state.clone()),
+            Json(ResetPasswordReq {
+                token: reset_tok.clone(),
+                new_password: "BrandNewPassword99!".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+
+        // Replay reset token rejected
+        assert_eq!(
+            auth_reset_password(
+                State(state.clone()),
+                Json(ResetPasswordReq {
+                    token: reset_tok,
+                    new_password: "AnotherPass88!".to_string(),
+                }),
+            )
+            .await
+            .into_response()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Previous session MUST be revoked!
+        assert!(state.user_from_headers(&auth_h).await.is_none());
+
+        // Login with new password succeeds!
+        let login_ok = auth_login(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(LoginReq {
+                email: "newuser@example.com".to_string(),
+                password: "BrandNewPassword99!".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(login_ok.status(), StatusCode::OK);
+
+        // 7. Bare-email validation blocks RFC 5322 display-name mail-bomb bypass on register!
+        let smuggled_reg = auth_register(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(RegisterReq {
+                email: "Alias <victim@example.com>".to_string(),
+                password: "StrongPass123!".to_string(),
+                display_name: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(smuggled_reg.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Second reload of schema v2 store MUST NOT backfill newly registered unverified users!
+        let reg_unver = auth_register(
+            State(state.clone()),
+            MaybePeer(None),
+            HeaderMap::new(),
+            Json(RegisterReq {
+                email: "stillunver@example.com".to_string(),
+                password: "StrongPass123!".to_string(),
+                display_name: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(reg_unver.status(), StatusCode::CREATED);
+        let reloaded_state = AppState::load(
+            auth_file.clone(),
+            tmp.0.join("analytics_store.json"),
+            None,
+            RoomAuthMode::Enforce,
+        )
+        .unwrap();
+        assert!(
+            reloaded_state.auth.read().await.users_by_email["stillunver@example.com"]
+                .email_verified_at
+                .is_none(),
+            "schema v2 reload must NOT backfill newly registered unverified user"
+        );
+
+        // 9. Expired token rejection + 5/24h daily cap enforcement + cross-purpose reset->verify rejection
+        let now_ts = Utc::now().timestamp();
+        let (expired_raw, expired_hash) = {
+            let mut g = state.auth.write().await;
+            let raw = generate_secret_token("emv");
+            let h = hash_email_token(&raw);
+            let still_uid = g.users_by_email["stillunver@example.com"].id.clone();
+            g.email_tokens_by_hash.insert(
+                h.clone(),
+                StoredEmailToken {
+                    user_id: still_uid,
+                    email: "stillunver@example.com".to_string(),
+                    purpose: "verify_email".to_string(),
+                    created_at: now_ts - 7200,
+                    expires_at: now_ts - 60,
+                    consumed_at: None,
+                },
+            );
+            (raw, h)
+        };
+        assert_eq!(
+            auth_verify_email(
+                State(state.clone()),
+                Json(VerifyEmailReq { token: expired_raw }),
+            )
+            .await
+            .into_response()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        state.auth.write().await.email_tokens_by_hash.remove(&expired_hash);
+
+        {
+            let mut g = state.auth.write().await;
+            for i in 0..5 {
+                let res = issue_email_token_in_store(
+                    &mut g,
+                    "u_cap",
+                    "captest@example.com",
+                    "verify_email",
+                    3600,
+                    0,
+                    5,
+                    now_ts - 600 + i * 10,
+                );
+                assert!(res.is_ok());
+            }
+            let sixth = issue_email_token_in_store(
+                &mut g,
+                "u_cap",
+                "captest@example.com",
+                "verify_email",
+                3600,
+                0,
+                5,
+                now_ts,
+            );
+            assert!(sixth.is_err(), "6th token within 24h must hit daily cap");
+        }
+
+        // 10. Password reset on an UNVERIFIED user marks verified & consumes pending verify_email tokens;
+        //     and reset_password token MUST be rejected on /v1/auth/verify-email!
+        let (unver_uid, unver_reset_tok) = {
+            let mut g = state.auth.write().await;
+            let uid = g.users_by_email["stillunver@example.com"].id.clone();
+            let (raw, _) = issue_email_token_in_store(
+                &mut g,
+                &uid,
+                "stillunver@example.com",
+                "reset_password",
+                3600,
+                0,
+                5,
+                now_ts,
+            )
+            .unwrap();
+            (uid, raw)
+        };
+        let _ = unver_uid;
+        assert_eq!(
+            auth_verify_email(
+                State(state.clone()),
+                Json(VerifyEmailReq {
+                    token: unver_reset_tok.clone(),
+                }),
+            )
+            .await
+            .into_response()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            auth_reset_password(
+                State(state.clone()),
+                Json(ResetPasswordReq {
+                    token: unver_reset_tok,
+                    new_password: "VerifiedViaReset99!".to_string(),
+                }),
+            )
+            .await
+            .into_response()
+            .status(),
+            StatusCode::OK
+        );
+        {
+            let g = state.auth.read().await;
+            assert!(g.users_by_email["stillunver@example.com"].email_verified_at.is_some());
+            assert!(g
+                .email_tokens_by_hash
+                .values()
+                .filter(|t| t.email == "stillunver@example.com" && t.purpose == "verify_email")
+                .all(|t| t.consumed_at.is_some()));
+        }
+
+        // 11. Surgical rollback on persist failure preserves unrelated users & reverts only target user!
+        let bad_dir = tmp.0.join("auth_as_dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let mut failing_state = state.clone();
+        failing_state.auth_file = bad_dir;
+        let (rb_tok, _) = {
+            let mut g = failing_state.auth.write().await;
+            g.users_by_email.insert(
+                "rollback@example.com".into(),
+                StoredUser {
+                    id: "u_rb".into(),
+                    email: "rollback@example.com".into(),
+                    display_name: "RB".into(),
+                    salt: String::new(),
+                    password_hash: "$argon2id$old".into(),
+                    password_algo: "argon2id".into(),
+                    tier: "free".into(),
+                    email_verified_at: None,
+                    created_at: now_ts,
+                },
+            );
+            issue_email_token_in_store(
+                &mut g,
+                "u_rb",
+                "rollback@example.com",
+                "verify_email",
+                3600,
+                0,
+                5,
+                now_ts,
+            )
+            .unwrap()
+        };
+        let fail_ver = auth_verify_email(
+            State(failing_state.clone()),
+            Json(VerifyEmailReq { token: rb_tok }),
+        )
+        .await
+        .into_response();
+        assert_eq!(fail_ver.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        {
+            let g = failing_state.auth.read().await;
+            assert!(
+                g.users_by_email["rollback@example.com"]
+                    .email_verified_at
+                    .is_none(),
+                "failed persist must surgically revert target user's email_verified_at"
+            );
+            assert!(
+                g.users_by_email.contains_key("newuser@example.com"),
+                "unrelated users must remain intact after surgical rollback"
+            );
+        }
     }
 }

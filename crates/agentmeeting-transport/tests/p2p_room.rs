@@ -52,6 +52,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
         agent_card: test_card("Intruder"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await;
     assert!(bad_join.is_err(), "wrong passcode should be rejected");
@@ -67,6 +68,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
         agent_card: test_card("Bob 的 WorkBuddy"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest join");
@@ -83,6 +85,7 @@ async fn e2e_p2p_1v1_lock_passcode_and_guardrail() {
         agent_card: test_card("Charlie"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await;
     assert!(third.is_err(), "room should be auto-locked when full");
@@ -201,6 +204,7 @@ async fn e2e_p2p_host_star_group_3_members() {
         agent_card: test_card("Codex"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest1 join");
@@ -214,6 +218,7 @@ async fn e2e_p2p_host_star_group_3_members() {
         agent_card: test_card("WorkBuddy"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest2 join");
@@ -284,6 +289,7 @@ async fn e2e_owner_binding_private_whisper_and_approval() {
         agent_card: test_card("默认管家"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("my_agent join");
@@ -302,6 +308,7 @@ async fn e2e_owner_binding_private_whisper_and_approval() {
         agent_card: test_card("朋友的 WorkBuddy"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("peer_agent join");
@@ -394,6 +401,7 @@ async fn e2e_owner_binding_private_whisper_and_approval() {
         agent_card: test_card("朋友小李"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest human join");
@@ -416,6 +424,7 @@ async fn e2e_owner_binding_private_whisper_and_approval() {
         agent_card: test_card("小李的 Codex"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest_agent join");
@@ -505,6 +514,7 @@ async fn e2e_rename_agent_quote_reply_kick_and_guest_cascade_leave() {
         agent_card: test_card("Codex"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("host_agent join");
@@ -596,6 +606,7 @@ async fn e2e_rename_agent_quote_reply_kick_and_guest_cascade_leave() {
         agent_card: test_card("Bob"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest_human join");
@@ -610,6 +621,7 @@ async fn e2e_rename_agent_quote_reply_kick_and_guest_cascade_leave() {
         agent_card: test_card("WorkBuddy"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest_agent join");
@@ -660,6 +672,7 @@ async fn e2e_remote_role_spoof_ignored_and_whisper_enforces_outbound_dlp() {
         agent_card: test_card("ExternalBot"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("peer_agent join");
@@ -730,6 +743,7 @@ async fn e2e_remote_role_spoof_ignored_and_whisper_enforces_outbound_dlp() {
         agent_card: test_card("MyCodex"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("my_agent join");
@@ -799,6 +813,7 @@ async fn e2e_remote_role_spoof_ignored_and_whisper_enforces_outbound_dlp() {
         agent_card: test_card("FakeSystem"),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await;
     assert!(
@@ -972,6 +987,7 @@ async fn e2e_extended_room_allows_late_join_and_updates_invite_card() {
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("late guest must be allowed to join after room extension");
@@ -1074,6 +1090,7 @@ async fn e2e_full_room_locks_and_member_leave_unlocks_signaling() {
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest1 join");
@@ -1117,6 +1134,7 @@ async fn e2e_full_room_locks_and_member_leave_unlocks_signaling() {
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest2 must be able to join after seat freed");
@@ -1156,6 +1174,7 @@ async fn e2e_turn_limit_pauses_without_destroying_room_and_host_can_unlimit() {
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest join");
@@ -1278,6 +1297,7 @@ async fn e2e_guest_abrupt_drop_auto_reconnects_preserving_member_id_and_bound_ag
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest human join");
@@ -1300,6 +1320,7 @@ async fn e2e_guest_abrupt_drop_auto_reconnects_preserving_member_id_and_bound_ag
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest agent join");
@@ -1402,6 +1423,7 @@ async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume()
         },
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("guest join");
@@ -1439,6 +1461,7 @@ async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume()
         owner_token_proof_hex: None,
         resume_member_id: Some(bob_id.clone()),
         resume_token_proof_hex: Some("deadbeef".repeat(8)),
+        client_instance_id: None,
     };
     let forged_bytes = serde_json::to_vec(&forged).unwrap();
     s_tx.write_all(&(forged_bytes.len() as u32).to_be_bytes())
@@ -1526,6 +1549,7 @@ async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume()
         owner_token_proof_hex: None,
         resume_member_id: None,
         resume_token_proof_hex: None,
+        client_instance_id: None,
     };
     let jb = serde_json::to_vec(&join2).unwrap();
     tx2.write_all(&(jb.len() as u32).to_be_bytes()).await.unwrap();
@@ -1555,6 +1579,7 @@ async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume()
         agent_card: AgentCardSummary::default(),
         relay: RelayConfig::Disabled,
         guardrail_block_high: true,
+        client_instance_id: None,
     })
     .await
     .expect("ghost agent join");
@@ -1583,4 +1608,267 @@ async fn e2e_reconnect_security_rejects_kicked_grace_expired_and_forged_resume()
     );
     assert_eq!(host2.status().await.members.len(), 1);
     host2.close("done").await.expect("host2 close");
+}
+
+#[tokio::test]
+async fn e2e_host_only_room_rename_syncs_peers_and_late_joiners() {
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "初始会议名".to_string(),
+        host_name: "老攀".to_string(),
+        host_role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        ttl_seconds: 120,
+        idle_timeout_seconds: 0,
+        max_members: 4,
+        max_turns: 0,
+        passcode: None,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        signaling_url: None,
+        auth_token: None,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("start host");
+
+    let stale_card = host.invite_card();
+    let guest1 = RoomHandle::join_guest(GuestConfig {
+        invite_card: stale_card.clone(),
+        passcode: None,
+        owner_token: None,
+        member_name: "访客A".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("guest1 join");
+    let mut g1_rx = guest1.subscribe_events();
+
+    // Non-host rename must be rejected!
+    assert!(
+        guest1.rename_topic("越权改名").await.is_err(),
+        "Guest must not be allowed to rename room topic"
+    );
+
+    // Host renames topic -> broadcasts RoomRenamed, updates host.invite_card() and guest1.status().topic
+    let updated = host
+        .rename_topic("  v0.6.3 架构定稿会  ")
+        .await
+        .expect("host rename");
+    assert_eq!(updated, "v0.6.3 架构定稿会");
+    assert_eq!(host.status().await.topic, "v0.6.3 架构定稿会");
+    assert_eq!(host.invite_card().topic, "v0.6.3 架构定稿会");
+
+    let renamed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::RoomRenamed {
+                old_topic,
+                new_topic,
+                changed_by,
+            }) = g1_rx.recv().await
+            {
+                return (old_topic, new_topic, changed_by);
+            }
+        }
+    })
+    .await
+    .expect("guest1 must receive RoomRenamed");
+    assert_eq!(renamed.0, "初始会议名");
+    assert_eq!(renamed.1, "v0.6.3 架构定稿会");
+    assert_eq!(renamed.2, "老攀");
+    assert_eq!(guest1.status().await.topic, "v0.6.3 架构定稿会");
+
+    // Late joiner using the OLD stale_card still gets the LIVE renamed topic via Challenge!
+    let guest2 = RoomHandle::join_guest(GuestConfig {
+        invite_card: stale_card,
+        passcode: None,
+        owner_token: None,
+        member_name: "访客B".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("guest2 join");
+    assert_eq!(guest2.status().await.topic, "v0.6.3 架构定稿会");
+
+    let _ = guest2.close("done").await;
+    let _ = guest1.close("done").await;
+    let _ = host.close("done").await;
+}
+
+#[tokio::test]
+async fn e2e_single_client_human_dedup_evicts_ghost_and_preserves_seat_cap() {
+    // 2-seat room: Host + 1 Guest Human
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "防重入会测试".to_string(),
+        host_name: "房主".to_string(),
+        host_role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        ttl_seconds: 120,
+        idle_timeout_seconds: 0,
+        max_members: 2,
+        max_turns: 0,
+        passcode: None,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        signaling_url: None,
+        auth_token: None,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("start host");
+
+    let card = host.invite_card();
+    let shared_client_id = "cid-desktop-same-user-001".to_string();
+
+    let first = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: None,
+        owner_token: None,
+        member_name: "小明".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: Some(shared_client_id.clone()),
+    })
+    .await
+    .expect("first join");
+    let mut first_rx = first.subscribe_events();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(host.status().await.members.len(), 2);
+
+    // Same desktop client joins again (e.g. crash/reload before grace expiry) -> must evict first,
+    // NOT fail with room-full and NOT show two "小明" participants!
+    let second = RoomHandle::join_guest(GuestConfig {
+        invite_card: card,
+        passcode: None,
+        owner_token: None,
+        member_name: "小明".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: Some(shared_client_id),
+    })
+    .await
+    .expect("second join from same client_instance_id must succeed by evicting stale session");
+
+    let evicted_reason = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = first_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("first ghost session must be evicted with RoomClosed");
+    assert!(evicted_reason.contains("同一客户端"));
+
+    let st = host.status().await;
+    assert_eq!(st.members.len(), 2, "must not duplicate human seats");
+    assert_eq!(
+        st.members.iter().filter(|m| m.name == "小明").count(),
+        1
+    );
+
+    let _ = second.close("done").await;
+    let _ = host.close("done").await;
+}
+
+#[tokio::test]
+async fn e2e_disconnect_grace_broadcasts_reconnecting_and_peer_official_signaling_fallback() {
+    assert_eq!(
+        agentmeeting_transport::peer_official_signaling_url(
+            agentmeeting_transport::CN_SIGNALING_URL
+        ),
+        Some(agentmeeting_transport::GLOBAL_SIGNALING_URL)
+    );
+    assert_eq!(
+        agentmeeting_transport::peer_official_signaling_url(
+            agentmeeting_transport::GLOBAL_SIGNALING_URL
+        ),
+        Some(agentmeeting_transport::CN_SIGNALING_URL)
+    );
+    assert_eq!(
+        agentmeeting_transport::peer_official_signaling_url("https://selfhosted.corp.local"),
+        None
+    );
+
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "断线状态测试".to_string(),
+        host_name: "房主".to_string(),
+        host_role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        ttl_seconds: 120,
+        idle_timeout_seconds: 0,
+        max_members: 4,
+        max_turns: 0,
+        passcode: None,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        signaling_url: None,
+        auth_token: None,
+        guardrail_block_high: true,
+    })
+    .await
+    .expect("start host");
+    host.set_disconnect_grace_secs(8);
+    let mut host_rx = host.subscribe_events();
+
+    let agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: host.owner_token(),
+        member_name: "远端Agent".to_string(),
+        role: SenderRole::Agent,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("agent join");
+    let agent_id = agent.status().await.local_member_id;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Simulate transient link drop -> Host must immediately broadcast Reconnecting, then Online on resume!
+    agent.drop_transport_link_for_test().await;
+
+    let mut saw_reconnecting = false;
+    let mut saw_online_again = false;
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        while let Ok(evt) = host_rx.recv().await {
+            if let RoomEvent::MemberPresenceChanged {
+                member_id,
+                connection_state,
+                ..
+            } = evt
+            {
+                if member_id == agent_id {
+                    if connection_state == agentmeeting_protocol::ConnectionState::Reconnecting {
+                        saw_reconnecting = true;
+                    } else if saw_reconnecting
+                        && connection_state == agentmeeting_protocol::ConnectionState::Online
+                    {
+                        saw_online_again = true;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    assert!(saw_reconnecting, "Host must broadcast Reconnecting during grace window");
+    assert!(saw_online_again, "Host must broadcast Online when Agent reconnects");
+
+    let _ = agent.close("done").await;
+    let _ = host.close("done").await;
 }

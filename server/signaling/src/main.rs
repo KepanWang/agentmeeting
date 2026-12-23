@@ -787,12 +787,12 @@ struct ClientArtifactMeta {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.6.2".to_string(),
+            latest_version: "0.6.3".to_string(),
             min_supported_version: "0.6.0".to_string(),
-            release_notes: "全面升级账号与房间安全：支持 Deep Link 链接直达、SHA-256 完整性校验更新器、会议续期同步/满员自动解锁/断网重连、邮箱验证与找回密码，以及 Apple 官方签名公证安装包。".to_string(),
+            release_notes: "支持国内外跨区双服互通与跨区中继、房主动态修改会议名、Agent 全员心跳与断线重连态展示、单客户端防重入会、Codex 中文项目/会话标题识别，以及中文输入法回车防误发。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.2_aarch64.dmg".to_string(),
-                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.2_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.3_aarch64.dmg".to_string(),
+                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.3_x64-setup.exe".to_string(),
             },
             artifacts: None,
         }
@@ -839,6 +839,7 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/rooms/{room_id}/lock", post(lock_room))
         .route("/v1/rooms/{room_id}/unlock", post(unlock_room))
         .route("/v1/rooms/{room_id}/extend", post(extend_room))
+        .route("/v1/rooms/{room_id}/topic", post(update_room_topic))
         .route("/v1/admin/stats", get(admin_stats))
         .route("/m/{room_id}", get(meeting_card_page))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -2424,6 +2425,59 @@ async fn unlock_room(
         return (
             StatusCode::OK,
             Json(serde_json::json!({ "locked": false, "room_id": room_id })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "room not found" })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateRoomTopicReq {
+    topic: String,
+}
+
+async fn update_room_topic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Json(req): Json<UpdateRoomTopicReq>,
+) -> impl IntoResponse {
+    let room_id = room_id.trim().to_lowercase();
+    let clean: String = req
+        .topic
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let clean = clean.trim().to_string();
+    if clean.is_empty() || clean.chars().count() > 100 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "topic must be 1..=100 characters" })),
+        )
+            .into_response();
+    }
+    let now = Utc::now().timestamp();
+    let mut rooms = state.rooms.write().await;
+    if let Some(rec) = rooms.get_mut(&room_id) {
+        if rec.card.expires_at <= now {
+            return (
+                StatusCode::GONE,
+                Json(serde_json::json!({ "error": "room already expired" })),
+            )
+                .into_response();
+        }
+        if let Err(resp) = verify_room_manage_token(&headers, rec, state.room_auth_mode, "topic") {
+            return resp;
+        }
+        rec.card.topic = clean.clone();
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "room_id": room_id, "topic": clean })),
         )
             .into_response();
     }

@@ -40,6 +40,19 @@ pub struct AgentCardSummary {
     pub capabilities: Vec<String>,
 }
 
+/// Live P2P connection state of a member in the room.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Online,
+    Reconnecting,
+    Offline,
+}
+
+fn default_connection_state() -> ConnectionState {
+    ConnectionState::Online
+}
+
 /// Active member in a Host-Star meeting room.
 fn default_listening() -> bool {
     true
@@ -62,6 +75,9 @@ pub struct MemberInfo {
     /// Whether this member (especially an MCP Agent) is actively listening (`meeting_wait`) vs paused/idle.
     #[serde(default = "default_listening")]
     pub listening: bool,
+    /// Live P2P transport state (`online` | `reconnecting` | `offline`).
+    #[serde(default = "default_connection_state")]
+    pub connection_state: ConnectionState,
 }
 
 impl MemberInfo {
@@ -217,6 +233,9 @@ pub enum WireFrame {
         resume_member_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_token_proof_hex: Option<String>,
+        /// Optional local random client instance UUID for single-client human deduplication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_instance_id: Option<String>,
     },
     /// Sent by Host after verifying passcode, room lock, and optional human approval.
     JoinDecision {
@@ -286,8 +305,20 @@ pub enum WireFrame {
     MaxTurnsUpdated { max_turns: u32 },
     /// Client -> Host active listening status update (MCP `meeting_wait` active vs paused/idle).
     UpdatePresence { listening: bool },
-    /// Host -> All broadcast of a member's listening status change.
-    MemberPresenceChanged { member_id: String, listening: bool },
+    /// Host -> All broadcast of a member's listening/connection status change.
+    MemberPresenceChanged {
+        member_id: String,
+        listening: bool,
+        #[serde(default = "default_connection_state")]
+        connection_state: ConnectionState,
+    },
+    /// Host-only room topic rename request / broadcast.
+    RenameRoom { new_topic: String },
+    RoomRenamed {
+        old_topic: String,
+        new_topic: String,
+        changed_by: String,
+    },
     /// Client -> Host request to rename a member (allowed for self, verified owner, or room Host).
     RenameMember {
         target_member_id: String,

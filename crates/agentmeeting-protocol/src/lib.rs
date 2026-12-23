@@ -6,8 +6,8 @@ pub use auth::{compute_passcode_proof, generate_nonce_hex, generate_passcode, ve
 pub use card::{InviteCard, ParsedInvite};
 pub use wire::{
     AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
-    MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage, SenderRole, TrustLevel, WireFrame,
-    extract_mentions,
+    ConnectionState, MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage, SenderRole,
+    TrustLevel, WireFrame, extract_mentions,
 };
 
 /// ALPN protocol identifier for AgentMeeting over iroh QUIC.

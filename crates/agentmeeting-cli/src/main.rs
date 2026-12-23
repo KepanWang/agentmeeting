@@ -232,9 +232,12 @@ async fn main() -> Result<()> {
                     let sig_url = resolve_signaling(signaling.clone())
                         .unwrap_or_else(|| default_sig.to_string());
                     let resolved =
-                        agentmeeting_transport::fetch_invite_card_by_code(&sig_url, &room_code)
-                            .await
-                            .with_context(|| format!("通过信令解析会议号 {room_code} 失败"))?;
+                        agentmeeting_transport::fetch_invite_card_by_code_with_fallback(
+                            &sig_url,
+                            &room_code,
+                        )
+                        .await
+                        .with_context(|| format!("通过信令解析会议号 {room_code} 失败"))?;
                     (
                         resolved,
                         InviteCard::extract_passcode(&card),
@@ -260,6 +263,7 @@ async fn main() -> Result<()> {
                 },
                 relay: resolve_relay(relay, no_relay),
                 guardrail_block_high: true,
+                client_instance_id: None,
             };
             let room = RoomHandle::join_guest(cfg).await?;
             interactive::run_interactive_room(room).await?;

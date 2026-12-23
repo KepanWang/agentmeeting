@@ -1704,7 +1704,7 @@ async fn e2e_host_only_room_rename_syncs_peers_and_late_joiners() {
 
 #[tokio::test]
 async fn e2e_single_client_human_dedup_evicts_ghost_and_preserves_seat_cap() {
-    // 2-seat room: Host + 1 Guest Human
+    // 3-seat room: Host + Guest Human + Guest's bound Agent
     let host = RoomHandle::start_host(HostConfig {
         topic: "防重入会测试".to_string(),
         host_name: "房主".to_string(),
@@ -1712,7 +1712,7 @@ async fn e2e_single_client_human_dedup_evicts_ghost_and_preserves_seat_cap() {
         agent_card: AgentCardSummary::default(),
         ttl_seconds: 120,
         idle_timeout_seconds: 0,
-        max_members: 2,
+        max_members: 3,
         max_turns: 0,
         passcode: None,
         require_passcode: false,
@@ -1741,11 +1741,53 @@ async fn e2e_single_client_human_dedup_evicts_ghost_and_preserves_seat_cap() {
     .await
     .expect("first join");
     let mut first_rx = first.subscribe_events();
+    let first_owner_tok = first.owner_token().expect("guest human gets owner_token");
+    let first_agent = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: None,
+        owner_token: Some(first_owner_tok),
+        member_name: "小明的Agent".to_string(),
+        role: SenderRole::Agent,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("first agent join");
+    let mut first_agent_rx = first_agent.subscribe_events();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(host.status().await.members.len(), 2);
+    assert_eq!(host.status().await.members.len(), 3);
 
-    // Same desktop client joins again (e.g. crash/reload before grace expiry) -> must evict first,
-    // NOT fail with room-full and NOT show two "小明" participants!
+    // P0 regression: while room is manually locked, rejoining with the same client_instance_id
+    // MUST be rejected cleanly WITHOUT evicting or corrupting the existing Human or Agent!
+    host.set_manual_lock(true).await.expect("lock room");
+    let locked_retry = RoomHandle::join_guest(GuestConfig {
+        invite_card: card.clone(),
+        passcode: None,
+        owner_token: None,
+        member_name: "小明".to_string(),
+        role: SenderRole::Human,
+        agent_card: AgentCardSummary::default(),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: Some(shared_client_id.clone()),
+    })
+    .await;
+    assert!(
+        locked_retry.is_err(),
+        "rejoin while manual_locked must be rejected"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        host.status().await.members.len(),
+        3,
+        "rejected rejoin must NOT evict or corrupt existing seats"
+    );
+    host.set_manual_lock(false).await.expect("unlock room");
+
+    // Unlocked room at full capacity (3/3): same desktop client joins again -> must evict first
+    // (freeing its seat before cap check) AND cascade-disconnect its stale bound Agent!
     let second = RoomHandle::join_guest(GuestConfig {
         invite_card: card,
         passcode: None,
@@ -1771,8 +1813,19 @@ async fn e2e_single_client_human_dedup_evicts_ghost_and_preserves_seat_cap() {
     .expect("first ghost session must be evicted with RoomClosed");
     assert!(evicted_reason.contains("同一客户端"));
 
+    let cascade_reason = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { reason }) = first_agent_rx.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("stale bound agent must be cascade-disconnected on client dedup eviction");
+    assert!(cascade_reason.contains("重新连接"));
+
     let st = host.status().await;
-    assert_eq!(st.members.len(), 2, "must not duplicate human seats");
+    assert_eq!(st.members.len(), 2, "must not duplicate human seats or leave orphan agent");
     assert_eq!(
         st.members.iter().filter(|m| m.name == "小明").count(),
         1
@@ -1871,4 +1924,96 @@ async fn e2e_disconnect_grace_broadcasts_reconnecting_and_peer_official_signalin
 
     let _ = agent.close("done").await;
     let _ = host.close("done").await;
+}
+
+#[tokio::test]
+async fn e2e_dual_signaling_fallback_state_machine_and_room_id_validation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let sample_card = agentmeeting_protocol::InviteCard {
+        version: 1,
+        room_id: "am-peer-9999".to_string(),
+        topic: "跨区房间".to_string(),
+        host_name: "GlobalHost".to_string(),
+        host_endpoint_id: "ep_global_host".to_string(),
+        direct_addrs: vec![],
+        relay_url: Some("https://relay.agentmeeting.io".to_string()),
+        signaling_url: Some("https://api.agentmeeting.io".to_string()),
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+        require_passcode: true,
+        max_members: 4,
+        max_turns: 0,
+    };
+    let ok_body = serde_json::json!({ "card": sample_card, "locked": false }).to_string();
+    let locked_body = serde_json::json!({ "card": sample_card, "locked": true }).to_string();
+
+    async fn spawn_mock_signaling(status: &'static str, body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                        b.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    let (not_found_srv, h1) = spawn_mock_signaling("404 Not Found", r#"{"error":"not found"}"#.into()).await;
+    let (ok_srv, h2) = spawn_mock_signaling("200 OK", ok_body).await;
+    let (locked_srv, h3) = spawn_mock_signaling("200 OK", locked_body).await;
+
+    // 1. Primary 404 -> falls back to peer and resolves InviteCard!
+    let resolved = agentmeeting_transport::fetch_invite_card_with_peer(
+        &not_found_srv,
+        Some(&ok_srv),
+        "am-peer-9999",
+    )
+    .await
+    .expect("404 on primary must fall back to peer");
+    assert_eq!(resolved.room_id, "am-peer-9999");
+    assert_eq!(resolved.topic, "跨区房间");
+
+    // 2. Primary Locked -> MUST NOT fall back to peer (even if peer has 200 OK)!
+    let locked_err = agentmeeting_transport::fetch_invite_card_with_peer(
+        &locked_srv,
+        Some(&ok_srv),
+        "am-peer-9999",
+    )
+    .await
+    .unwrap_err();
+    assert!(locked_err.to_string().contains("锁门") || locked_err.to_string().contains("已满"));
+
+    // 3. No peer configured (custom self-hosted) -> returns not found without fallback
+    assert!(
+        agentmeeting_transport::fetch_invite_card_with_peer(&not_found_srv, None, "am-peer-9999")
+            .await
+            .is_err()
+    );
+
+    // 4. Malformed / path-injection room_id rejected before hitting network
+    let bad_err = agentmeeting_transport::fetch_invite_card_with_peer(
+        &not_found_srv,
+        Some(&ok_srv),
+        "../admin/stats",
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_err.to_string().contains("无效的会议号格式"));
+
+    h1.abort();
+    h2.abort();
+    h3.abort();
 }

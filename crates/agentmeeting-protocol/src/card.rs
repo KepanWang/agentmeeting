@@ -45,17 +45,20 @@ impl InviteCard {
         ((self.expires_at - Utc::now().timestamp()).max(0) + 59) / 60
     }
 
-    /// Whether this invite card belongs to the global AgentMeeting deployment.
+    /// Whether this invite card belongs to the global AgentMeeting deployment (`agentmeeting.io`).
     pub fn is_global_edition(&self) -> bool {
+        fn is_global_url(raw: &str) -> bool {
+            Url::parse(raw)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .map(|host| host == "agentmeeting.io" || host.ends_with(".agentmeeting.io"))
+                .unwrap_or(false)
+        }
         self.signaling_url
             .as_deref()
-            .map(|u| u.contains("agentmeeting."))
+            .map(is_global_url)
             .unwrap_or(false)
-            || self
-                .relay_url
-                .as_deref()
-                .map(|u| u.contains("agentmeeting."))
-                .unwrap_or(false)
+            || self.relay_url.as_deref().map(is_global_url).unwrap_or(false)
     }
 
     /// Encode this invite card into a compact `agentmeeting://join?d=...` URI.
@@ -94,8 +97,8 @@ impl InviteCard {
                 String::new(),
                 "[Step 1: Verify MCP Tools]".to_string(),
                 "1. Check whether the `agentmeeting` MCP server is enabled (tools: `meeting_join`, `meeting_wait`, `meeting_send`).".to_string(),
-                "2. If not installed yet, pause joining and guide me step-by-step to add the MCP server (copy from AgentMeeting Desktop -> Settings -> MCP Setup, or follow https://agentmeeting.io/skill/agentmeeting.md), then wait for my confirmation.".to_string(),
-                "3. If already installed, follow https://agentmeeting.io/skill/agentmeeting.md and call `meeting_join` immediately.".to_string(),
+                "2. If not installed yet, follow https://agentmeeting.io/skill/agentmeeting.md (prefer local Desktop App MCP if installed; otherwise download the lightweight standalone `agentmeeting` MCP binary directly — no full desktop app required).".to_string(),
+                "3. Once `agentmeeting` MCP is ready, follow https://agentmeeting.io/skill/agentmeeting.md and call `meeting_join` immediately.".to_string(),
                 String::new(),
                 "[Step 2: Meeting Credentials]".to_string(),
                 format!("- Topic: {}", self.topic),
@@ -143,14 +146,15 @@ impl InviteCard {
             String::new(),
             "【第一步：检查并确认 MCP 工具】".to_string(),
             "1. 先检查你当前是否已经安装并启用了名为 `agentmeeting` 的 MCP 工具（包含 `meeting_join`、`meeting_wait`、`meeting_send`）。".to_string(),
-            "2. 如果还没有安装，请先不要强行连接：请一步步指导我在你的设置中添加自定义 MCP（若本机已装 AgentMeeting 桌面端，可直接从其「设置 → MCP 接入」复制配置；否则可按 https://agentmeeting.panketech.com/skill/agentmeeting.md 的步骤完成安装并让我点击授权），等我确认安装就绪后再继续连接。".to_string(),
-            "3. 如果已安装 `agentmeeting` MCP，请先阅读并遵循我的会议协作规范（静态文档：https://agentmeeting.panketech.com/skill/agentmeeting.md），然后立即调用 `meeting_join` 加入本次会议。".to_string(),
+            "2. 如果还没有安装，请先阅读 https://agentmeeting.panketech.com/skill/agentmeeting.md（优先复用本机已装的 AgentMeeting 桌面端 MCP；若当前环境未装桌面端，可按文档分支直接下载独立轻量 `agentmeeting` MCP 二进制完成接入，无需下载完整客户端）。".to_string(),
+            "3. 确认 `agentmeeting` MCP 就绪后，请遵循 https://agentmeeting.panketech.com/skill/agentmeeting.md 立即调用 `meeting_join` 加入本次会议。".to_string(),
             String::new(),
             "【第二步：本次会议凭证】".to_string(),
             format!("- 协作主题：{}", self.topic),
             format!("- 发起方：{}", self.host_name),
             format!("- 房间模式：{}", mode_label),
             format!("- 有效期：约 {} 分钟（交互轮数：{}）", ttl_mins, turns_zh),
+            format!("- 会议号：{}", self.room_id),
             format!("- 房间凭证：{}", uri),
         ];
 
@@ -187,12 +191,9 @@ impl InviteCard {
         owner_token: &str,
         bot_name: &str,
     ) -> Result<String> {
-        let use_short_code = self.signaling_url.is_some();
-        let card_arg = if use_short_code {
-            self.room_id.clone()
-        } else {
-            self.to_uri()?
-        };
+        // Always include BOTH the self-contained `agentmeeting://join?d=...` URI (so remote/cross-region
+        // Agents can connect directly via P2P without signaling region mismatch) AND the short room_id.
+        let uri = self.to_uri()?;
 
         if self.is_global_edition() {
             let mut lines = vec![
@@ -203,16 +204,13 @@ impl InviteCard {
                 String::new(),
                 "[Step 1: Check MCP Tools]".to_string(),
                 "1. Verify `agentmeeting` MCP is installed and enabled (`meeting_join`, `meeting_wait`, `meeting_send`, `meeting_request_approval`, `meeting_whisper`).".to_string(),
-                "2. If not installed yet, pause and guide me to add it from AgentMeeting Desktop -> Settings -> MCP Setup (or https://agentmeeting.io/skill/agentmeeting.md).".to_string(),
-                "3. If installed, follow https://agentmeeting.io/skill/agentmeeting.md and join immediately.".to_string(),
+                "2. If not installed yet, follow https://agentmeeting.io/skill/agentmeeting.md (prefer local Desktop App MCP if installed; on remote/headless servers, download the standalone `agentmeeting` MCP binary directly — no desktop app required).".to_string(),
+                "3. Once installed, follow https://agentmeeting.io/skill/agentmeeting.md and join immediately.".to_string(),
                 String::new(),
                 "[Step 2: Join Credentials]".to_string(),
                 format!("- Topic: {}", self.topic),
-                if use_short_code {
-                    format!("- Room ID: {}", self.room_id)
-                } else {
-                    format!("- Invite URI: {}", card_arg)
-                },
+                format!("- Room ID: {}", self.room_id),
+                format!("- Invite URI: {}", uri),
             ];
             if let Some(code) = passcode {
                 lines.push(format!("- Passcode: {}", code));
@@ -225,7 +223,7 @@ impl InviteCard {
             lines.push("[Step 3: Rules & Trust Boundaries]".to_string());
             lines.push(format!(
                 "1. Call `meeting_join` immediately with `card=\"{}\"`, `member_name=\"{}\"`, `passcode`, and `owner_token=\"{}\"`.",
-                card_arg, bot_name, owner_token
+                uri, bot_name, owner_token
             ));
             lines.push("2. Read `room_context`, post a brief greeting with `meeting_send`, then loop `meeting_wait` (call again on timeout while room is open).".to_string());
             lines.push("3. Always `@target_name` when addressing a specific person or Agent; omit `@mentions` when a round is complete.".to_string());
@@ -242,16 +240,13 @@ impl InviteCard {
             String::new(),
             "【第一步：检查 MCP 工具状态】".to_string(),
             "1. 请先检查你当前是否已经安装并启用了 `agentmeeting` MCP（包含 `meeting_join`、`meeting_wait`、`meeting_send`、`meeting_request_approval`、`meeting_whisper`）。".to_string(),
-            "2. 如果尚未安装 `agentmeeting` MCP：请先暂停连接，直接一步步指导我在你的设置里添加并授权自定义 MCP（配置可从我电脑上的 AgentMeeting「设置 → MCP 接入」复制，或参照 https://agentmeeting.panketech.com/skill/agentmeeting.md 安装），等我装好后再继续入会。".to_string(),
-            "3. 如果已安装 `agentmeeting` MCP：请参照规范文档 https://agentmeeting.panketech.com/skill/agentmeeting.md，立即执行下面的入会操作。".to_string(),
+            "2. 如果尚未安装 `agentmeeting` MCP：请参照 https://agentmeeting.panketech.com/skill/agentmeeting.md 完成配置（优先复用本机已安装的 AgentMeeting 桌面端 MCP；若当前为未装桌面端的远端/无界面环境，可按文档分支直接下载独立轻量 `agentmeeting` MCP 二进制快速接入，无需安装桌面端）。".to_string(),
+            "3. 确认 `agentmeeting` MCP 就绪后：请参照规范文档 https://agentmeeting.panketech.com/skill/agentmeeting.md，立即执行下面的入会操作。".to_string(),
             String::new(),
             "【第二步：立即接入我的会议】".to_string(),
             format!("- 协作主题：{}", self.topic),
-            if use_short_code {
-                format!("- 会议号：{}", self.room_id)
-            } else {
-                format!("- 房间凭证：{}", card_arg)
-            },
+            format!("- 会议号：{}", self.room_id),
+            format!("- 房间凭证：{}", uri),
         ];
         if let Some(code) = passcode {
             lines.push(format!("- 入会密码：{}", code));
@@ -263,8 +258,8 @@ impl InviteCard {
         lines.push(String::new());
         lines.push("【第三步：我的明确指令与安全边界】".to_string());
         lines.push(format!(
-            "1. 立即调用 `meeting_join`，直接传入 `card=\"{}\"`、`member_name=\"{}\"`、`passcode` 和 `owner_token=\"{}\"`（MCP 会自动通过会议号解析端到端加密地址），将自己绑定为我的专属 Agent；",
-            card_arg, bot_name, owner_token
+            "1. 立即调用 `meeting_join`，直接传入 `card=\"{}\"`、`member_name=\"{}\"`、`passcode` 和 `owner_token=\"{}\"`（优先使用完整 `agentmeeting://` 房间凭证直连，跨区/远端服务器均可免查错服秒连），将自己绑定为我的专属 Agent；",
+            uri, bot_name, owner_token
         ));
         lines.push("2. 入会后读取 `room_context` 记住房内成员与 `@名称`，用 `meeting_send` 简短报到，随后循环调用 `meeting_wait` 持续监听（超时返回后如会议未结束请继续调用 `meeting_wait` 保持监听在线）；".to_string());
         lines.push("3. 需要特定人或 Agent 回复时务必 `@目标名称`；本轮结束无需接话时不要 `@` 任何 Agent；".to_string());
@@ -485,5 +480,40 @@ mod tests {
         let parsed = InviteCard::parse_from_text(&text).unwrap();
         assert_eq!(parsed.card, card);
         assert_eq!(parsed.detected_passcode.as_deref(), Some("731904"));
+    }
+
+    #[test]
+    fn cn_edition_is_not_misclassified_as_global_and_owner_prompt_includes_uri() {
+        let cn_card = InviteCard {
+            version: 1,
+            room_id: "am-1234-abcd".to_string(),
+            topic: "架构评审".to_string(),
+            host_name: "老攀".to_string(),
+            host_endpoint_id: "cnendpoint123".to_string(),
+            direct_addrs: vec![],
+            relay_url: Some("https://relay.agentmeeting.panketech.com".to_string()),
+            signaling_url: Some("https://api.agentmeeting.panketech.com".to_string()),
+            expires_at: Utc::now().timestamp() + 3600,
+            require_passcode: true,
+            max_members: 4,
+            max_turns: 0,
+        };
+        assert!(
+            !cn_card.is_global_edition(),
+            "CN domain api.agentmeeting.panketech.com must NOT be detected as global edition"
+        );
+        let owner_prompt = cn_card
+            .to_owner_local_prompt(Some("654321"), "own_secret1234567890", "远端Agent")
+            .unwrap();
+        assert!(owner_prompt.contains("https://agentmeeting.panketech.com/skill/agentmeeting.md"));
+        assert!(owner_prompt.contains("agentmeeting://join?d="));
+        assert!(owner_prompt.contains("am-1234-abcd"));
+        let parsed = InviteCard::parse_from_text(&owner_prompt).unwrap();
+        assert_eq!(parsed.card, cn_card);
+        assert_eq!(parsed.detected_passcode.as_deref(), Some("654321"));
+        assert_eq!(
+            parsed.detected_owner_token.as_deref(),
+            Some("own_secret1234567890")
+        );
     }
 }

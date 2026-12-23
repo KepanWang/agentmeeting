@@ -4,7 +4,7 @@ use agentmeeting_protocol::{
 };
 use agentmeeting_transport::{
     GuestConfig, HostConfig, RelayConfig, RoomEvent, RoomHandle, RoomStatus, SendOutcome,
-    fetch_invite_card_by_code,
+    fetch_invite_card_by_code_with_fallback,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -629,7 +629,8 @@ fn evaluate_wake(
         RoomEvent::RoomExtended { .. }
         | RoomEvent::MemberPresenceChanged { .. }
         | RoomEvent::MaxTurnsUpdated { .. }
-        | RoomEvent::ConnectionStateChanged { .. } => None,
+        | RoomEvent::ConnectionStateChanged { .. }
+        | RoomEvent::RoomRenamed { .. } => None,
         RoomEvent::TurnLimitReached { .. } => Some("turn_limit_reached"),
         RoomEvent::MemberRenamed { is_self, .. } => {
             if *is_self {
@@ -765,7 +766,7 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
                 .or_else(|| std::env::var("AGENTCHAT_SIGNALING_URL").ok())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_sig.to_string());
-            let fetched = fetch_invite_card_by_code(&sig_url, &code).await?;
+            let fetched = fetch_invite_card_by_code_with_fallback(&sig_url, &code).await?;
             (
                 fetched,
                 InviteCard::extract_passcode(raw_card),
@@ -790,6 +791,7 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
         },
         relay: state.default_relay.clone(),
         guardrail_block_high: true,
+        client_instance_id: None,
     };
 
     let room = RoomHandle::join_guest(cfg).await?;

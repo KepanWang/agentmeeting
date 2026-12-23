@@ -2,8 +2,8 @@ use crate::framing::{read_frame, write_frame};
 use agentmeeting_guardrail::{GuardrailReport, LocalGuardrail};
 use agentmeeting_protocol::{
     ALPN, AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
-    InviteCard, LEGACY_ALPN, MemberEventKind, MemberInfo, PrivateWhisper, QuotedMessage,
-    SenderRole, TrustLevel, WireFrame, compute_passcode_proof, extract_mentions,
+    ConnectionState, InviteCard, LEGACY_ALPN, MemberEventKind, MemberInfo, PrivateWhisper,
+    QuotedMessage, SenderRole, TrustLevel, WireFrame, compute_passcode_proof, extract_mentions,
     generate_nonce_hex, generate_passcode, verify_passcode_proof,
 };
 use anyhow::{Context, Result, bail};
@@ -100,6 +100,8 @@ pub struct GuestConfig {
     pub agent_card: AgentCardSummary,
     pub relay: RelayConfig,
     pub guardrail_block_high: bool,
+    /// Optional local random client instance UUID for single-client human deduplication on Host.
+    pub client_instance_id: Option<String>,
 }
 
 /// Real-time transparent network statistics (proving zero cloud content upload).
@@ -223,6 +225,12 @@ pub enum RoomEvent {
     MemberPresenceChanged {
         member_id: String,
         listening: bool,
+        connection_state: ConnectionState,
+    },
+    RoomRenamed {
+        old_topic: String,
+        new_topic: String,
+        changed_by: String,
     },
     MemberRenamed {
         member_id: String,
@@ -284,20 +292,53 @@ fn compute_trust_level(
     }
 }
 
-async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
+async fn bind_iroh_endpoint_with_relays(
+    relay: &RelayConfig,
+    extra_relays: &[String],
+    alpns: Vec<Vec<u8>>,
+) -> Result<Endpoint> {
     let builder = match relay {
-        RelayConfig::Default => Endpoint::builder(presets::N0).alpns(alpns),
+        RelayConfig::Default if extra_relays.is_empty() => {
+            Endpoint::builder(presets::N0).alpns(alpns)
+        }
         // Keep relay transport slot initialized empty so user can hot-toggle relay ON/OFF live inside an active room!
         RelayConfig::Disabled => Endpoint::builder(presets::Minimal)
             .alpns(alpns)
             .relay_mode(RelayMode::Custom(RelayMap::empty())),
         RelayConfig::Custom { url } => {
-            let relay_url = RelayUrl::from_str(url)
-                .with_context(|| format!("无效的自定义中继 URL: {url}"))?;
-            let relay_map = RelayMap::from_iter([relay_url]);
+            let mut urls: Vec<RelayUrl> = Vec::new();
+            for raw in extra_relays.iter().chain(std::iter::once(url)) {
+                if let Ok(parsed) = RelayUrl::from_str(raw.trim()) {
+                    if !urls.contains(&parsed) {
+                        urls.push(parsed);
+                    }
+                }
+            }
+            if urls.is_empty() {
+                bail!("无效的自定义中继 URL: {url}");
+            }
+            let relay_map = RelayMap::from_iter(urls);
             Endpoint::builder(presets::Minimal)
                 .alpns(alpns)
                 .relay_mode(RelayMode::Custom(relay_map))
+        }
+        RelayConfig::Default => {
+            let mut urls: Vec<RelayUrl> = Vec::new();
+            for raw in extra_relays {
+                if let Ok(parsed) = RelayUrl::from_str(raw.trim()) {
+                    if !urls.contains(&parsed) {
+                        urls.push(parsed);
+                    }
+                }
+            }
+            if urls.is_empty() {
+                Endpoint::builder(presets::N0).alpns(alpns)
+            } else {
+                let relay_map = RelayMap::from_iter(urls);
+                Endpoint::builder(presets::Minimal)
+                    .alpns(alpns)
+                    .relay_mode(RelayMode::Custom(relay_map))
+            }
         }
     };
     let ep = builder.bind().await.context("绑定 iroh QUIC 端点失败")?;
@@ -305,6 +346,10 @@ async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<
         let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
     }
     Ok(ep)
+}
+
+async fn bind_iroh_endpoint(relay: &RelayConfig, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
+    bind_iroh_endpoint_with_relays(relay, &[], alpns).await
 }
 
 fn generate_room_id() -> String {
@@ -365,6 +410,8 @@ pub enum RoomHandle {
 pub struct HostRoomInner {
     endpoint: Endpoint,
     invite_card: InviteCard,
+    /// Dynamic live room topic (Host-only mutable, synced to peers & signaling).
+    topic: std::sync::RwLock<String>,
     passcode: Option<String>,
     /// Local-only secret token for the Host human itself.
     owner_token: String,
@@ -375,6 +422,8 @@ pub struct HostRoomInner {
     reconnect_tokens: RwLock<HashMap<String, String>>,
     /// Map of `member_id -> monotonic connection generation` preventing stale reader cleanup from clobbering a resumed stream.
     peer_generations: RwLock<HashMap<String, u64>>,
+    /// Map of `member_id -> client_instance_id` for single-client human deduplication.
+    peer_client_instances: RwLock<HashMap<String, String>>,
     conn_gen_seq: AtomicU64,
     local_member: MemberInfo,
     guardrail: LocalGuardrail,
@@ -385,6 +434,8 @@ pub struct HostRoomInner {
     signaling_manage_token: RwLock<Option<String>>,
     /// Serializes signaling lock/unlock HTTP updates and caches the last confirmed lock state.
     signaling_lock_sync: Mutex<Option<bool>>,
+    /// Serializes signaling topic HTTP updates so rapid renames never overwrite newer titles out-of-order.
+    signaling_topic_sync: Mutex<()>,
     members: RwLock<Vec<MemberInfo>>,
     peer_txs: RwLock<HashMap<String, mpsc::Sender<WireFrame>>>,
     /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
@@ -553,6 +604,7 @@ impl RoomHandle {
             owner_id: None,
             owner_name: None,
             listening: true,
+            connection_state: ConnectionState::Online,
         };
 
         let (events_tx, _) = broadcast::channel(256);
@@ -564,14 +616,17 @@ impl RoomHandle {
             stats.cloud_sig.fetch_add(initial_sig_bytes, Ordering::Relaxed);
         }
 
+        let initial_topic = invite_card.topic.clone();
         let inner = Arc::new(HostRoomInner {
             endpoint,
             invite_card: invite_card.clone(),
+            topic: std::sync::RwLock::new(initial_topic),
             passcode,
             owner_token,
             owner_tokens: RwLock::new(initial_owner_tokens),
             reconnect_tokens: RwLock::new(HashMap::new()),
             peer_generations: RwLock::new(HashMap::new()),
+            peer_client_instances: RwLock::new(HashMap::new()),
             conn_gen_seq: AtomicU64::new(0),
             local_member: host_member.clone(),
             guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
@@ -579,6 +634,7 @@ impl RoomHandle {
             signaling_registered: AtomicBool::new(signaling_registered),
             signaling_manage_token: RwLock::new(manage_token),
             signaling_lock_sync: Mutex::new(Some(false)),
+            signaling_topic_sync: Mutex::new(()),
             members: RwLock::new(vec![host_member]),
             peer_txs: RwLock::new(HashMap::new()),
             approval_routes: RwLock::new(HashMap::new()),
@@ -603,10 +659,11 @@ impl RoomHandle {
             run_host_accept_loop(accept_inner).await;
         });
 
-        // Spawn periodic Ping/Pong RTT probe on Host to measure real E2E latency to connected peers.
+        // Spawn periodic Ping/Pong heartbeat & RTT probe to ALL connected peers on Host
+        // (detects silently dropped remote Agents/Guests cleanly within heartbeat timeout).
         let ping_inner = Arc::clone(&inner);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            let mut ticker = tokio::time::interval(Duration::from_secs(6));
             loop {
                 ticker.tick().await;
                 if ping_inner.closed.load(Ordering::Relaxed) {
@@ -614,9 +671,9 @@ impl RoomHandle {
                 }
                 let txs: Vec<mpsc::Sender<WireFrame>> =
                     ping_inner.peer_txs.read().await.values().cloned().collect();
-                if let Some(first_tx) = txs.first() {
-                    let now_ms = Utc::now().timestamp_millis();
-                    let _ = first_tx.try_send(WireFrame::Ping { ts: now_ms });
+                let now_ms = Utc::now().timestamp_millis();
+                for tx in txs {
+                    let _ = tx.try_send(WireFrame::Ping { ts: now_ms });
                 }
             }
         });
@@ -664,23 +721,24 @@ impl RoomHandle {
             bail!("该会议卡片已过期，请向发起方获取新卡片");
         }
 
-        let effective_relay = match &cfg.relay {
-            RelayConfig::Disabled => RelayConfig::Disabled,
-            RelayConfig::Custom { url } => RelayConfig::Custom { url: url.clone() },
-            RelayConfig::Default => match &cfg.invite_card.relay_url {
-                Some(url) => RelayConfig::Custom { url: url.clone() },
-                None => RelayConfig::Default,
-            },
-        };
-
-        let endpoint = bind_iroh_endpoint(&effective_relay, vec![]).await?;
+        // Cross-region relay interoperability: include Host's invite_card relay_url FIRST alongside
+        // Guest's configured relay so CN <-> Global P2P relay fallback works seamlessly!
+        let mut extra_relays = Vec::new();
+        if !matches!(cfg.relay, RelayConfig::Disabled) {
+            if let Some(ref card_relay) = cfg.invite_card.relay_url {
+                if !card_relay.trim().is_empty() {
+                    extra_relays.push(card_relay.clone());
+                }
+            }
+        }
+        let endpoint = bind_iroh_endpoint_with_relays(&cfg.relay, &extra_relays, vec![]).await?;
         let local_ep_id = endpoint.id().to_string();
 
         let host_id = EndpointId::from_str(&cfg.invite_card.host_endpoint_id)
             .context("卡片中的发起方公钥（host_endpoint_id）格式无效")?;
         let mut target_addr = EndpointAddr::new(host_id);
         if let Some(r_url) = &cfg.invite_card.relay_url {
-            if !matches!(effective_relay, RelayConfig::Disabled) {
+            if !matches!(cfg.relay, RelayConfig::Disabled) {
                 if let Ok(parsed) = RelayUrl::from_str(r_url) {
                     target_addr = target_addr.with_relay_url(parsed);
                 }
@@ -713,19 +771,25 @@ impl RoomHandle {
             .context("发起方在握手前关闭了连接")?;
         stats.p2p_recv.fetch_add(n_bytes as u64, Ordering::Relaxed);
 
-        let (nonce_hex, room_id, require_passcode, challenge_expires_at) = match challenge_frame {
-            WireFrame::Challenge {
-                nonce_hex,
-                room_id,
-                require_passcode,
-                expires_at,
-                ..
-            } => (nonce_hex, room_id, require_passcode, expires_at),
-            other => bail!("握手协议异常，预期 Challenge，收到: {other:?}"),
-        };
+        let (nonce_hex, room_id, challenge_topic, require_passcode, challenge_expires_at) =
+            match challenge_frame {
+                WireFrame::Challenge {
+                    nonce_hex,
+                    room_id,
+                    topic,
+                    require_passcode,
+                    expires_at,
+                    ..
+                } => (nonce_hex, room_id, topic, require_passcode, expires_at),
+                other => bail!("握手协议异常，预期 Challenge，收到: {other:?}"),
+            };
 
         if room_id != cfg.invite_card.room_id {
             bail!("安全拦截：房间号与卡片不匹配");
+        }
+        let mut live_invite_card = cfg.invite_card;
+        if !challenge_topic.trim().is_empty() {
+            live_invite_card.topic = challenge_topic;
         }
 
         // 2. Compute channel-bound passcode & optional owner_token proofs.
@@ -737,7 +801,7 @@ impl RoomHandle {
             Some(compute_passcode_proof(
                 code,
                 &room_id,
-                &cfg.invite_card.host_endpoint_id,
+                &live_invite_card.host_endpoint_id,
                 &local_ep_id,
                 &nonce_hex,
             ))
@@ -749,7 +813,7 @@ impl RoomHandle {
             compute_passcode_proof(
                 tok,
                 &room_id,
-                &cfg.invite_card.host_endpoint_id,
+                &live_invite_card.host_endpoint_id,
                 &local_ep_id,
                 &nonce_hex,
             )
@@ -763,6 +827,7 @@ impl RoomHandle {
             owner_token_proof_hex,
             resume_member_id: None,
             resume_token_proof_hex: None,
+            client_instance_id: cfg.client_instance_id.clone(),
         };
         let sent = write_frame(&mut send_stream, &join_req).await?;
         stats.p2p_sent.fetch_add(sent as u64, Ordering::Relaxed);
@@ -819,9 +884,10 @@ impl RoomHandle {
         let (events_tx, _) = broadcast::channel(256);
 
         let effective_expires_at = challenge_expires_at;
+        let allow_relay_initial = !matches!(cfg.relay, RelayConfig::Disabled);
         let inner = Arc::new(GuestSessionInner {
             endpoint,
-            invite_card: std::sync::RwLock::new(cfg.invite_card),
+            invite_card: std::sync::RwLock::new(live_invite_card),
             passcode: cfg.passcode,
             owner_token: cfg.owner_token,
             agent_card: cfg.agent_card,
@@ -838,7 +904,7 @@ impl RoomHandle {
             turns_used: AtomicU32::new(turns_used),
             max_turns: AtomicU32::new(max_turns),
             closed: AtomicBool::new(false),
-            allow_relay: AtomicBool::new(!matches!(effective_relay, RelayConfig::Disabled)),
+            allow_relay: AtomicBool::new(allow_relay_initial),
             latency_ms: AtomicU32::new(0),
             stats,
             outbound_tx,
@@ -876,6 +942,9 @@ impl RoomHandle {
         match self {
             RoomHandle::Host(h) => {
                 let mut card = h.invite_card.clone();
+                if let Ok(t) = h.topic.read() {
+                    card.topic = t.clone();
+                }
                 card.expires_at = h.expires_at.load(Ordering::Relaxed);
                 card.max_turns = h.max_turns.load(Ordering::Relaxed);
                 card
@@ -1019,6 +1088,81 @@ impl RoomHandle {
         Ok(effective)
     }
 
+    /// Rename the meeting topic live (Host-only). Broadcasts `RoomRenamed` to all peers
+    /// and best-effort syncs the updated title to the signaling server for `/m/{room_id}` cards.
+    pub async fn rename_topic(&self, new_topic: &str) -> Result<String> {
+        let RoomHandle::Host(h) = self else {
+            bail!("只有房主可以修改会议名称");
+        };
+        if h.closed.load(Ordering::Relaxed) {
+            bail!("会议已结束，无法修改会议名称");
+        }
+        let clean: String = new_topic
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let clean = clean.trim().to_string();
+        if clean.is_empty() {
+            bail!("会议名称不能为空");
+        }
+        if clean.chars().count() > 100 {
+            bail!("会议名称长度不能超过 100 个字符");
+        }
+        let old_topic = {
+            let mut w = h.topic.write().unwrap_or_else(|e| e.into_inner());
+            if *w == clean {
+                return Ok(clean);
+            }
+            std::mem::replace(&mut *w, clean.clone())
+        };
+        let changed_by = h
+            .members
+            .read()
+            .await
+            .iter()
+            .find(|m| m.member_id == h.local_member.member_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| h.local_member.name.clone());
+        let frame = WireFrame::RoomRenamed {
+            old_topic: old_topic.clone(),
+            new_topic: clean.clone(),
+            changed_by: changed_by.clone(),
+        };
+        let txs: Vec<mpsc::Sender<WireFrame>> = h.peer_txs.read().await.values().cloned().collect();
+        for tx in txs {
+            let _ = tx.try_send(frame.clone());
+        }
+        let _ = h.events_tx.send(RoomEvent::RoomRenamed {
+            old_topic,
+            new_topic: clean.clone(),
+            changed_by,
+        });
+        // Best-effort serialized sync to signaling so rapid renames always converge to the latest topic.
+        if h.signaling_registered.load(Ordering::Relaxed) {
+            if let Some(sig_url) = h.signaling_url.clone() {
+                let host_clone = Arc::clone(h);
+                tokio::spawn(async move {
+                    let _guard = host_clone.signaling_topic_sync.lock().await;
+                    let latest_topic = host_clone
+                        .topic
+                        .read()
+                        .map(|t| t.clone())
+                        .unwrap_or_else(|e| e.into_inner().clone());
+                    let tok = host_clone.signaling_manage_token.read().await.clone();
+                    let _ = update_room_topic_on_signaling(
+                        &sig_url,
+                        &host_clone.invite_card.room_id,
+                        &latest_topic,
+                        tok.as_deref(),
+                    )
+                    .await;
+                });
+            }
+        }
+        Ok(clean)
+    }
+
     /// Report whether this member (e.g. an MCP Agent) is actively listening (`meeting_wait`) vs paused/idle.
     pub async fn set_listening(&self, listening: bool) {
         match self {
@@ -1036,6 +1180,7 @@ impl RoomHandle {
                 let frame = WireFrame::MemberPresenceChanged {
                     member_id: member_id.clone(),
                     listening,
+                    connection_state: ConnectionState::Online,
                 };
                 let txs: Vec<mpsc::Sender<WireFrame>> =
                     h.peer_txs.read().await.values().cloned().collect();
@@ -1045,6 +1190,7 @@ impl RoomHandle {
                 let _ = h.events_tx.send(RoomEvent::MemberPresenceChanged {
                     member_id,
                     listening,
+                    connection_state: ConnectionState::Online,
                 });
             }
             RoomHandle::Guest(g) => {
@@ -1490,14 +1636,26 @@ impl RoomHandle {
             flag.store(false, Ordering::Relaxed);
             Ok(false)
         } else {
-            // Hot-insert the configured encrypted relay URL back into the live Endpoint.
-            let url_str = fallback_relay_url
-                .or(card_relay.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("未配置可用的加密中继节点地址"))?;
-            let relay_url = RelayUrl::from_str(url_str)
-                .with_context(|| format!("无效的加密中继 URL: {url_str}"))?;
-            let cfg = Arc::new(IrohRelayConfig::from(relay_url.clone()));
-            let _ = endpoint.insert_relay(relay_url, cfg).await;
+            // Hot-insert BOTH Host's cross-region card_relay and local fallback_relay_url (deduplicated)
+            // so cross-region CN <-> Global relay fallback survives OFF -> ON toggles.
+            let mut urls_to_insert: Vec<RelayUrl> = Vec::new();
+            for candidate in [card_relay.as_deref(), fallback_relay_url]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(u) = RelayUrl::from_str(candidate.trim()) {
+                    if !urls_to_insert.contains(&u) {
+                        urls_to_insert.push(u);
+                    }
+                }
+            }
+            if urls_to_insert.is_empty() {
+                bail!("未配置可用的加密中继节点地址");
+            }
+            for relay_url in urls_to_insert {
+                let cfg = Arc::new(IrohRelayConfig::from(relay_url.clone()));
+                let _ = endpoint.insert_relay(relay_url, cfg).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
             flag.store(true, Ordering::Relaxed);
             Ok(true)
@@ -1513,9 +1671,14 @@ impl RoomHandle {
                     members.len(),
                     h.invite_card.max_members,
                 );
+                let live_topic = h
+                    .topic
+                    .read()
+                    .map(|t| t.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
                 RoomStatus {
                     room_id: h.invite_card.room_id.clone(),
-                    topic: h.invite_card.topic.clone(),
+                    topic: live_topic,
                     is_host: true,
                     local_member_id: h.local_member.member_id.clone(),
                     local_owner_id: None,
@@ -1642,10 +1805,12 @@ impl RoomHandle {
                     let mut rtok_g = h.reconnect_tokens.write().await;
                     let mut otok_g = h.owner_tokens.write().await;
                     let mut gens_g = h.peer_generations.write().await;
+                    let mut cinst_g = h.peer_client_instances.write().await;
                     let mut txs_g = h.peer_txs.write().await;
                     rtok_g.clear();
                     otok_g.clear();
                     gens_g.clear();
+                    cinst_g.clear();
                     txs_g.drain().map(|(_, tx)| tx).collect()
                 };
                 for tx in txs {
@@ -1788,6 +1953,7 @@ async fn apply_kick_on_host(
         let mut rtok_g = host.reconnect_tokens.write().await;
         let mut otok_g = host.owner_tokens.write().await;
         let mut gens_g = host.peer_generations.write().await;
+        let mut cinst_g = host.peer_client_instances.write().await;
         let mut txs_g = host.peer_txs.write().await;
 
         let removed = members_g.remove(idx);
@@ -1795,6 +1961,7 @@ async fn apply_kick_on_host(
         rtok_g.remove(target_member_id);
         otok_g.remove(target_member_id);
         gens_g.remove(target_member_id);
+        cinst_g.remove(target_member_id);
         let removed_tx = txs_g.remove(target_member_id);
         let remaining_txs: Vec<mpsc::Sender<WireFrame>> = txs_g.values().cloned().collect();
         (
@@ -1921,13 +2088,14 @@ async fn attempt_guest_reconnect(
         .p2p_recv
         .fetch_add(n_bytes as u64, Ordering::Relaxed);
 
-    let (nonce_hex, room_id, challenge_expires_at) = match challenge_frame {
+    let (nonce_hex, room_id, challenge_topic, challenge_expires_at) = match challenge_frame {
         WireFrame::Challenge {
             nonce_hex,
             room_id,
+            topic,
             expires_at,
             ..
-        } => (nonce_hex, room_id, expires_at),
+        } => (nonce_hex, room_id, topic, expires_at),
         other => {
             return Err(GuestReconnectError::Transient(format!(
                 "预期 Challenge，收到: {other:?}"
@@ -1978,6 +2146,7 @@ async fn attempt_guest_reconnect(
         owner_token_proof_hex,
         resume_member_id: Some(inner.local_member_id.clone()),
         resume_token_proof_hex: Some(resume_proof),
+        client_instance_id: None,
     };
     let sent = tokio::time::timeout(
         Duration::from_secs(6),
@@ -2022,6 +2191,23 @@ async fn attempt_guest_reconnect(
             inner
                 .expires_at
                 .fetch_max(challenge_expires_at, Ordering::Relaxed);
+            if !challenge_topic.trim().is_empty() {
+                let changed_old = inner.invite_card.write().ok().and_then(|mut c| {
+                    if c.topic != challenge_topic {
+                        let prev = std::mem::replace(&mut c.topic, challenge_topic.clone());
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(old_topic) = changed_old {
+                    let _ = inner.events_tx.send(RoomEvent::RoomRenamed {
+                        old_topic,
+                        new_topic: challenge_topic,
+                        changed_by: card.host_name.clone(),
+                    });
+                }
+            }
             *inner.active_conn.lock().await = Some(dial);
             Ok((send_stream, recv_stream))
         }
@@ -2179,6 +2365,7 @@ async fn run_guest_connection_supervisor(
                                 WireFrame::MemberPresenceChanged {
                                     member_id,
                                     listening,
+                                    connection_state,
                                 } => {
                                     {
                                         let mut guard = inner.members.write().await;
@@ -2186,14 +2373,30 @@ async fn run_guest_connection_supervisor(
                                             guard.iter_mut().find(|m| m.member_id == member_id)
                                         {
                                             m.listening = listening;
+                                            m.connection_state = connection_state;
                                         }
                                     }
                                     let _ = inner.events_tx.send(
                                         RoomEvent::MemberPresenceChanged {
                                             member_id,
                                             listening,
+                                            connection_state,
                                         },
                                     );
+                                }
+                                WireFrame::RoomRenamed {
+                                    old_topic,
+                                    new_topic,
+                                    changed_by,
+                                } => {
+                                    if let Ok(mut card_w) = inner.invite_card.write() {
+                                        card_w.topic = new_topic.clone();
+                                    }
+                                    let _ = inner.events_tx.send(RoomEvent::RoomRenamed {
+                                        old_topic,
+                                        new_topic,
+                                        changed_by,
+                                    });
                                 }
                                 WireFrame::MemberRenamed {
                                     member_id,
@@ -2428,10 +2631,15 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
     let current_members = host.members.read().await.len() as u16;
 
     // 1. Send Challenge.
+    let live_topic = host
+        .topic
+        .read()
+        .map(|t| t.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
     let challenge = WireFrame::Challenge {
         nonce_hex: nonce_hex.clone(),
         room_id: host.invite_card.room_id.clone(),
-        topic: host.invite_card.topic.clone(),
+        topic: live_topic,
         require_passcode: host.passcode.is_some(),
         max_members: host.invite_card.max_members,
         current_members,
@@ -2454,6 +2662,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         owner_token_proof_hex,
         resume_member_id,
         resume_token_proof_hex,
+        client_instance_id,
     ) = match req_frame {
         WireFrame::JoinRequest {
             member_name,
@@ -2463,6 +2672,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             owner_token_proof_hex,
             resume_member_id,
             resume_token_proof_hex,
+            client_instance_id,
         } => (
             member_name,
             role,
@@ -2471,6 +2681,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             owner_token_proof_hex,
             resume_member_id,
             resume_token_proof_hex,
+            client_instance_id,
         ),
         _ => {
             let _ = reject_peer(&host, &mut send_stream, "非法握手帧").await;
@@ -2502,7 +2713,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         // Atomic resume under canonical lock order: members -> reconnect_tokens -> peer_generations -> peer_txs.
         // Prevents TOCTOU zombie sessions racing with kick/cleanup/close AND binds resume to original EndpointId!
         let resumed_opt = {
-            let members_g = host.members.write().await;
+            let mut members_g = host.members.write().await;
             let rtok_g = host.reconnect_tokens.read().await;
             let mut gens_g = host.peer_generations.write().await;
             let mut txs_g = host.peer_txs.write().await;
@@ -2528,18 +2739,26 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
 
             if valid_tok {
                 if let Some(m) = members_g
-                    .iter()
+                    .iter_mut()
                     .find(|m| m.member_id == rid && m.endpoint_id == remote_ep_id)
                 {
+                    let was_reconnecting = m.connection_state != ConnectionState::Online;
+                    m.connection_state = ConnectionState::Online;
+                    let cloned_m = m.clone();
                     gens_g.insert(rid.to_string(), conn_gen);
                     txs_g.insert(rid.to_string(), peer_tx);
                     let snapshot = members_g.clone();
+                    let other_txs: Vec<mpsc::Sender<WireFrame>> = txs_g
+                        .iter()
+                        .filter(|(id, _)| id.as_str() != rid)
+                        .map(|(_, tx)| tx.clone())
+                        .collect();
                     let locked = is_effective_locked(
                         host.manual_locked.load(Ordering::Relaxed),
                         snapshot.len(),
                         host.invite_card.max_members,
                     );
-                    Some((m.clone(), snapshot, locked))
+                    Some((cloned_m, snapshot, locked, was_reconnecting, other_txs))
                 } else {
                     None
                 }
@@ -2548,10 +2767,28 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             }
         };
 
-        let Some((resumed_member, members_snapshot, room_locked)) = resumed_opt else {
+        let Some((resumed_member, members_snapshot, room_locked, was_reconnecting, other_txs)) =
+            resumed_opt
+        else {
             let _ = reject_peer(&host, &mut send_stream, "重连凭证已失效或已被移出会议").await;
             return Ok(());
         };
+
+        if was_reconnecting {
+            let online_evt = WireFrame::MemberPresenceChanged {
+                member_id: resumed_member.member_id.clone(),
+                listening: resumed_member.listening,
+                connection_state: ConnectionState::Online,
+            };
+            for tx in other_txs {
+                let _ = tx.try_send(online_evt.clone());
+            }
+            let _ = host.events_tx.send(RoomEvent::MemberPresenceChanged {
+                member_id: resumed_member.member_id.clone(),
+                listening: resumed_member.listening,
+                connection_state: ConnectionState::Online,
+            });
+        }
 
         let decision = WireFrame::JoinDecision {
             accepted: true,
@@ -2639,14 +2876,37 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
         };
         let reconnect_token = generate_reconnect_token();
 
+        let clean_client_instance_id: Option<String> = client_instance_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 128);
+
         // Atomic admission under canonical lock order:
-        // members -> reconnect_tokens -> owner_tokens -> peer_generations -> peer_txs.
-        let admit_res: std::result::Result<(MemberInfo, Vec<MemberInfo>, bool), String> = {
+        // members -> reconnect_tokens -> owner_tokens -> peer_generations -> peer_client_instances -> peer_txs.
+        type EvictedDuplicate = (MemberInfo, Option<mpsc::Sender<WireFrame>>, Vec<mpsc::Sender<WireFrame>>);
+        let admit_res: std::result::Result<(MemberInfo, Vec<MemberInfo>, bool, Option<EvictedDuplicate>), String> = {
             let mut members_g = host.members.write().await;
             let mut rtok_g = host.reconnect_tokens.write().await;
             let mut otok_g = host.owner_tokens.write().await;
             let mut gens_g = host.peer_generations.write().await;
+            let mut cinst_g = host.peer_client_instances.write().await;
             let mut txs_g = host.peer_txs.write().await;
+
+            // Locate any existing Human seat for the same client_instance_id WITHOUT mutating yet.
+            // Admission checks MUST succeed before evicting the duplicate so rejected joins
+            // (e.g. while manual_locked == true) never silently corrupt the live roster!
+            let dup_pos: Option<usize> = if role == SenderRole::Human && owner_id.is_none() {
+                clean_client_instance_id.as_ref().and_then(|cid| {
+                    members_g.iter().position(|m| {
+                        !m.is_host
+                            && m.role == SenderRole::Human
+                            && m.owner_id.is_none()
+                            && cinst_g.get(&m.member_id).map(|v| v == cid).unwrap_or(false)
+                    })
+                })
+            } else {
+                None
+            };
+            let effective_len = members_g.len().saturating_sub(usize::from(dup_pos.is_some()));
 
             if host.closed.load(Ordering::Relaxed)
                 || host.expires_at.load(Ordering::Relaxed) <= Utc::now().timestamp()
@@ -2654,13 +2914,24 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                 Err("会议已结束或过期".to_string())
             } else if !is_owner_bound_agent && host.manual_locked.load(Ordering::Relaxed) {
                 Err("房主已手动锁定房间".to_string())
-            } else if members_g.len() >= host.invite_card.max_members as usize {
+            } else if effective_len >= host.invite_card.max_members as usize {
                 Err(format!(
                     "房间已满（{}/{} 席）并自动锁门",
                     members_g.len(),
                     host.invite_card.max_members
                 ))
             } else {
+                let evicted_dup: Option<EvictedDuplicate> = dup_pos.map(|old_pos| {
+                    let old_member = members_g.remove(old_pos);
+                    rtok_g.remove(&old_member.member_id);
+                    otok_g.remove(&old_member.member_id);
+                    gens_g.remove(&old_member.member_id);
+                    cinst_g.remove(&old_member.member_id);
+                    let old_tx = txs_g.remove(&old_member.member_id);
+                    let other_txs: Vec<mpsc::Sender<WireFrame>> =
+                        txs_g.values().cloned().collect();
+                    (old_member, old_tx, other_txs)
+                });
                 let owner_name = owner_id.as_ref().and_then(|oid| {
                     members_g
                         .iter()
@@ -2677,6 +2948,7 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                     owner_id: owner_id.clone(),
                     owner_name,
                     listening: true,
+                    connection_state: ConnectionState::Online,
                 };
                 members_g.push(new_member.clone());
                 rtok_g.insert(member_id.clone(), reconnect_token.clone());
@@ -2684,23 +2956,68 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                     otok_g.insert(member_id.clone(), otok.clone());
                 }
                 gens_g.insert(member_id.clone(), conn_gen);
+                if let Some(ref cid) = clean_client_instance_id {
+                    cinst_g.insert(member_id.clone(), cid.clone());
+                }
                 txs_g.insert(member_id.clone(), peer_tx);
                 let locked = is_effective_locked(
                     host.manual_locked.load(Ordering::Relaxed),
                     members_g.len(),
                     host.invite_card.max_members,
                 );
-                Ok((new_member, members_g.clone(), locked))
+                Ok((new_member, members_g.clone(), locked, evicted_dup))
             }
         };
 
-        let (new_member, members_snapshot, room_locked) = match admit_res {
+        let (new_member, members_snapshot, room_locked, evicted_dup) = match admit_res {
             Ok(v) => v,
             Err(reason) => {
                 let _ = reject_peer(&host, &mut send_stream, &reason).await;
                 return Ok(());
             }
         };
+
+        // Notify evicted duplicate client session & cascade any bound agents from the stale session.
+        if let Some((old_member, old_tx, other_txs)) = evicted_dup {
+            if let Some(tx) = old_tx {
+                let _ = tx.try_send(WireFrame::RoomClosed {
+                    reason: "同一客户端重新加入会议，旧连接已自动替换".to_string(),
+                });
+            }
+            let left_evt = WireFrame::MemberEvent {
+                kind: MemberEventKind::Left,
+                member: old_member.clone(),
+                members_count: members_snapshot.len() as u16,
+                room_locked,
+            };
+            for tx in other_txs {
+                let _ = tx.try_send(left_evt.clone());
+            }
+            let _ = host.events_tx.send(RoomEvent::MemberChanged {
+                kind: MemberEventKind::Left,
+                member: old_member.clone(),
+                members_count: members_snapshot.len() as u16,
+                room_locked,
+            });
+            let owned_agent_ids: Vec<String> = host
+                .members
+                .read()
+                .await
+                .iter()
+                .filter(|m| m.owner_id.as_deref() == Some(old_member.member_id.as_str()))
+                .map(|m| m.member_id.clone())
+                .collect();
+            for agent_id in owned_agent_ids {
+                let _ = apply_kick_on_host(
+                    &host,
+                    &host.local_member.member_id,
+                    &agent_id,
+                    "主人已通过同一客户端重新连接，请重新绑定入会",
+                    MemberEventKind::Left,
+                )
+                .await;
+            }
+        }
 
         // Send JoinDecision (accepted). If write fails, immediately roll back admission so no seat leaks!
         let decision = WireFrame::JoinDecision {
@@ -2725,14 +3042,21 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                 let mut rtok_g = host.reconnect_tokens.write().await;
                 let mut otok_g = host.owner_tokens.write().await;
                 let mut gens_g = host.peer_generations.write().await;
+                let mut cinst_g = host.peer_client_instances.write().await;
                 let mut txs_g = host.peer_txs.write().await;
                 if gens_g.get(&member_id).copied() == Some(conn_gen) {
                     members_g.retain(|m| m.member_id != member_id);
                     rtok_g.remove(&member_id);
                     otok_g.remove(&member_id);
                     gens_g.remove(&member_id);
+                    cinst_g.remove(&member_id);
                     txs_g.remove(&member_id);
                 }
+                drop((members_g, rtok_g, otok_g, gens_g, cinst_g, txs_g));
+                let sync_host = Arc::clone(&host);
+                tokio::spawn(async move {
+                    sync_signaling_lock_state(&sync_host).await;
+                });
                 return Ok(());
             }
         }
@@ -2796,10 +3120,11 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
             let _ = send_stream.finish();
         });
 
-        // Reader loop for this peer.
+        // Reader loop for this peer with 30s heartbeat liveness timeout
+        // (Host pings every 6s and Guest pings every 4s, so a silent 30s gap means a dead link).
         loop {
-            match read_frame(&mut recv_stream).await {
-                Ok(Some((frame, n))) => {
+            match tokio::time::timeout(Duration::from_secs(30), read_frame(&mut recv_stream)).await {
+                Ok(Ok(Some((frame, n)))) => {
                     host.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
                     match frame {
                         WireFrame::SendMessage {
@@ -2981,18 +3306,19 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                                 if let Some(m) = guard.iter_mut().find(|m| m.member_id == member_id) {
                                     if m.listening != listening {
                                         m.listening = listening;
-                                        true
+                                        Some(m.connection_state)
                                     } else {
-                                        false
+                                        None
                                     }
                                 } else {
-                                    false
+                                    None
                                 }
                             };
-                            if changed {
+                            if let Some(connection_state) = changed {
                                 let evt = WireFrame::MemberPresenceChanged {
                                     member_id: member_id.clone(),
                                     listening,
+                                    connection_state,
                                 };
                                 for tx in host.peer_txs.read().await.values() {
                                     let _ = tx.try_send(evt.clone());
@@ -3000,8 +3326,15 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                                 let _ = host.events_tx.send(RoomEvent::MemberPresenceChanged {
                                     member_id: member_id.clone(),
                                     listening,
+                                    connection_state,
                                 });
                             }
+                        }
+                        WireFrame::RenameRoom { .. } => {
+                            warn!(
+                                "rejected RenameRoom from non-host peer {} (Host-only permission)",
+                                member_id
+                            );
                         }
                         WireFrame::RenameMember {
                             target_member_id,
@@ -3049,15 +3382,60 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
                         _ => {}
                     }
                 }
-                Ok(None) | Err(_) => break,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
             }
         }
     }
 
-    // For abnormal transport drops (not explicit LeaveRoom), allow a grace window for seamless reconnect!
+    // Immediately drop the stale recv_stream and close this stale QUIC connection generation
+    // BEFORE entering the grace window so a half-open peer receives a close signal and triggers
+    // auto-reconnect promptly instead of blackholing frames during the 20s grace window!
+    drop(recv_stream);
+    if !graceful_leave {
+        conn.close(1u32.into(), b"peer_liveness_timeout");
+    }
+
+    // For abnormal transport drops (not explicit LeaveRoom), allow a grace window for seamless reconnect
+    // and immediately broadcast `connection_state: Reconnecting` so the room UI shows live disconnect status!
     if !graceful_leave && !host.closed.load(Ordering::Relaxed) {
         let grace_secs = host.disconnect_grace_secs.load(Ordering::Relaxed);
         if grace_secs > 0 {
+            let reconnecting_info = {
+                let mut members_g = host.members.write().await;
+                let gens_g = host.peer_generations.read().await;
+                let txs_g = host.peer_txs.read().await;
+                if gens_g.get(&member_id).copied() == Some(conn_gen) {
+                    if let Some(m) = members_g.iter_mut().find(|m| m.member_id == member_id) {
+                        m.connection_state = ConnectionState::Reconnecting;
+                        let other_txs: Vec<mpsc::Sender<WireFrame>> = txs_g
+                            .iter()
+                            .filter(|(id, _)| id.as_str() != member_id.as_str())
+                            .map(|(_, tx)| tx.clone())
+                            .collect();
+                        Some((m.listening, other_txs))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((listening, other_txs)) = reconnecting_info {
+                let evt = WireFrame::MemberPresenceChanged {
+                    member_id: member_id.clone(),
+                    listening,
+                    connection_state: ConnectionState::Reconnecting,
+                };
+                for tx in other_txs {
+                    let _ = tx.try_send(evt.clone());
+                }
+                let _ = host.events_tx.send(RoomEvent::MemberPresenceChanged {
+                    member_id: member_id.clone(),
+                    listening,
+                    connection_state: ConnectionState::Reconnecting,
+                });
+            }
+
             let deadline = tokio::time::Instant::now() + Duration::from_secs(grace_secs);
             while tokio::time::Instant::now() < deadline {
                 if host.closed.load(Ordering::Relaxed) {
@@ -3073,18 +3451,20 @@ async fn handle_host_peer(host: Arc<HostRoomInner>, conn: iroh::endpoint::Connec
     }
 
     // Atomic cleanup under canonical lock order:
-    // members -> reconnect_tokens -> owner_tokens -> peer_generations -> peer_txs.
+    // members -> reconnect_tokens -> owner_tokens -> peer_generations -> peer_client_instances -> peer_txs.
     let cleanup_opt = {
         let mut members_g = host.members.write().await;
         let mut rtok_g = host.reconnect_tokens.write().await;
         let mut otok_g = host.owner_tokens.write().await;
         let mut gens_g = host.peer_generations.write().await;
+        let mut cinst_g = host.peer_client_instances.write().await;
         let mut txs_g = host.peer_txs.write().await;
 
         if gens_g.get(&member_id).copied() != Some(conn_gen) {
             return Ok(());
         }
         gens_g.remove(&member_id);
+        cinst_g.remove(&member_id);
         txs_g.remove(&member_id);
         rtok_g.remove(&member_id);
         otok_g.remove(&member_id);
@@ -3339,17 +3719,56 @@ async fn fetch_invite_card_for_reconnect(signaling_url: &str, room_id: &str) -> 
     Ok(rec.card)
 }
 
-/// Resolve a short room code (e.g. `8492-x7k9`, `am-8492-x7k9`, or legacy `ac-8492-x7k9`)
-/// via the zero-knowledge signaling API to obtain its `InviteCard`.
-/// Note: Passcodes are NEVER stored on the signaling server and are still verified end-to-end.
-pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> Result<InviteCard> {
+pub const CN_SIGNALING_URL: &str = "https://api.agentmeeting.panketech.com";
+pub const GLOBAL_SIGNALING_URL: &str = "https://api.agentmeeting.io";
+
+/// Return the peer official signaling server for cross-region CN <-> Global short-code fallback.
+/// Returns `None` for custom self-hosted signaling URLs so private deployments never leak lookups.
+pub fn peer_official_signaling_url(primary: &str) -> Option<&'static str> {
+    let host = reqwest::Url::parse(primary.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))?;
+    if host == "api.agentmeeting.panketech.com" {
+        Some(GLOBAL_SIGNALING_URL)
+    } else if host == "api.agentmeeting.io" {
+        Some(CN_SIGNALING_URL)
+    } else {
+        None
+    }
+}
+
+enum SignalingLookupError {
+    NotFound(String),
+    Locked(String),
+    Network(String),
+    Other(String),
+}
+
+fn is_valid_room_id_segment(room_id: &str) -> bool {
+    let len = room_id.len();
+    (3..=64).contains(&len)
+        && room_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+async fn fetch_invite_card_single_server(
+    signaling_url: &str,
+    raw_code: &str,
+) -> std::result::Result<InviteCard, SignalingLookupError> {
     let cleaned = raw_code.trim().to_lowercase();
+    if !is_valid_room_id_segment(&cleaned) {
+        return Err(SignalingLookupError::Other(format!(
+            "无效的会议号格式：{cleaned}（仅支持字母、数字与短横线）"
+        )));
+    }
     let candidates: Vec<String> = if cleaned.starts_with("am-") || cleaned.starts_with("ac-") {
         vec![cleaned]
     } else {
         vec![format!("am-{cleaned}"), format!("ac-{cleaned}")]
     };
-    let client = build_signaling_http_client(8)?;
+    let client = build_signaling_http_client(6)
+        .map_err(|e| SignalingLookupError::Other(e.to_string()))?;
     #[derive(Deserialize)]
     struct RoomRec {
         card: InviteCard,
@@ -3363,23 +3782,156 @@ pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> R
             .get(&url)
             .send()
             .await
-            .with_context(|| format!("查询会议号失败（无法连接 {url}）"))?;
+            .map_err(|e| SignalingLookupError::Network(format!("无法连接 {url}: {e}")))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             if idx + 1 < candidates.len() {
                 continue;
             }
-            bail!("未找到会议号 {room_id}（可能已过期或已散会）");
+            return Err(SignalingLookupError::NotFound(room_id.clone()));
+        }
+        if resp.status() == reqwest::StatusCode::LOCKED {
+            return Err(SignalingLookupError::Locked(room_id.clone()));
         }
         if !resp.status().is_success() {
-            bail!("查询会议号失败: HTTP {}", resp.status());
+            return Err(SignalingLookupError::Other(format!(
+                "查询会议号失败: HTTP {}",
+                resp.status()
+            )));
         }
-        let rec: RoomRec = resp.json().await.context("解析信令服务器房间数据失败")?;
+        let rec: RoomRec = resp
+            .json()
+            .await
+            .map_err(|e| SignalingLookupError::Other(format!("解析信令服务器房间数据失败: {e}")))?;
         if rec.locked {
-            bail!("会议 {room_id} 已满员或被房主锁门");
+            return Err(SignalingLookupError::Locked(room_id.clone()));
         }
         return Ok(rec.card);
     }
-    bail!("未找到会议号 {last_room_id}（可能已过期或已散会）")
+    Err(SignalingLookupError::NotFound(last_room_id))
+}
+
+/// Resolve a short room code via a single zero-knowledge signaling API.
+pub async fn fetch_invite_card_by_code(signaling_url: &str, raw_code: &str) -> Result<InviteCard> {
+    match fetch_invite_card_single_server(signaling_url, raw_code).await {
+        Ok(card) => Ok(card),
+        Err(SignalingLookupError::NotFound(rid)) => {
+            bail!("未找到会议号 {rid}（可能已过期或已散会）")
+        }
+        Err(SignalingLookupError::Locked(rid)) => {
+            bail!("会议 {rid} 已满员或被房主锁门")
+        }
+        Err(SignalingLookupError::Network(msg)) | Err(SignalingLookupError::Other(msg)) => {
+            bail!("{msg}")
+        }
+    }
+}
+
+/// Resolve a short room code with automatic CN <-> Global cross-region fallback on 404/network failure.
+/// If primary returns Locked, does NOT fall back (room exists on primary). Custom self-hosted URLs never fall back.
+pub async fn fetch_invite_card_by_code_with_fallback(
+    primary_signaling_url: &str,
+    raw_code: &str,
+) -> Result<InviteCard> {
+    let peer_url = peer_official_signaling_url(primary_signaling_url);
+    fetch_invite_card_with_peer(primary_signaling_url, peer_url, raw_code).await
+}
+
+/// Testable core for dual-server short-code resolution (used by `fetch_invite_card_by_code_with_fallback`).
+pub async fn fetch_invite_card_with_peer(
+    primary_signaling_url: &str,
+    peer_signaling_url: Option<&str>,
+    raw_code: &str,
+) -> Result<InviteCard> {
+    match fetch_invite_card_single_server(primary_signaling_url, raw_code).await {
+        Ok(card) => Ok(card),
+        Err(SignalingLookupError::Locked(rid)) => {
+            bail!("会议 {rid} 已满员或被房主锁门")
+        }
+        Err(primary_err) => {
+            if matches!(primary_err, SignalingLookupError::Other(_)) {
+                let SignalingLookupError::Other(msg) = primary_err else {
+                    unreachable!()
+                };
+                bail!("{msg}");
+            }
+            let Some(peer_url) = peer_signaling_url else {
+                match primary_err {
+                    SignalingLookupError::NotFound(rid) => {
+                        bail!("未找到会议号 {rid}（可能已过期或已散会）")
+                    }
+                    SignalingLookupError::Network(msg) | SignalingLookupError::Other(msg) => {
+                        bail!("{msg}")
+                    }
+                    SignalingLookupError::Locked(rid) => {
+                        bail!("会议 {rid} 已满员或被房主锁门")
+                    }
+                }
+            };
+            match fetch_invite_card_single_server(peer_url, raw_code).await {
+                Ok(card) => {
+                    info!(
+                        "短会议号 {} 通过跨区信令回退解析成功（{}）",
+                        card.room_id, peer_url
+                    );
+                    Ok(card)
+                }
+                Err(SignalingLookupError::Locked(rid)) => {
+                    bail!("会议 {rid} 已满员或被房主锁门")
+                }
+                Err(SignalingLookupError::NotFound(rid)) => match primary_err {
+                    SignalingLookupError::NotFound(_) => {
+                        bail!("未找到会议号 {rid}（已检索中国区与国际区信令服务器，可能已过期或已散会）")
+                    }
+                    SignalingLookupError::Network(msg) => {
+                        bail!("主信令连接失败（{msg}），且对端区域未找到会议号 {rid}")
+                    }
+                    SignalingLookupError::Other(msg) => bail!("{msg}"),
+                    SignalingLookupError::Locked(rid) => {
+                        bail!("会议 {rid} 已满员或被房主锁门")
+                    }
+                },
+                Err(SignalingLookupError::Network(peer_msg)) => match primary_err {
+                    SignalingLookupError::NotFound(rid) => {
+                        bail!("当前区域未找到会议号 {rid}，且跨区信令暂不可达（{peer_msg}）")
+                    }
+                    SignalingLookupError::Network(msg) => {
+                        bail!("双区信令均不可达（主区: {msg}；对端区: {peer_msg}）")
+                    }
+                    SignalingLookupError::Other(msg) => bail!("{msg}"),
+                    SignalingLookupError::Locked(rid) => {
+                        bail!("会议 {rid} 已满员或被房主锁门")
+                    }
+                },
+                Err(SignalingLookupError::Other(msg)) => bail!("{msg}"),
+            }
+        }
+    }
+}
+
+async fn update_room_topic_on_signaling(
+    base_url: &str,
+    room_id: &str,
+    new_topic: &str,
+    manage_token: Option<&str>,
+) -> Result<()> {
+    let url = format!(
+        "{}/v1/rooms/{}/topic",
+        base_url.trim_end_matches('/'),
+        room_id
+    );
+    let client = build_signaling_http_client(4)?;
+    let mut req = client.post(url).json(&serde_json::json!({ "topic": new_topic }));
+    if let Some(tok) = manage_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("x-room-manage-token", tok);
+    }
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!("signaling topic update {} returned HTTP {}", room_id, resp.status());
+        }
+        Err(e) => warn!("signaling topic update {} request failed: {e}", room_id),
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn delete_room_on_signaling(

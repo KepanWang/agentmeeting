@@ -8,5 +8,6 @@ description = "Read-only local discovery scanner and 1-click launcher for instal
 [dependencies]
 anyhow.workspace = true
 dirs.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -8,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
-/// Read-only metadata for a recent local Codex session (read strictly from line-1 header; never reads chat messages).
+/// Read-only metadata for a recent local Codex session (read strictly from line-1 header & index metadata; never reads chat messages).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexSessionInfo {
     pub session_id: String,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub cwd: String,
     pub updated_at: i64,
 }
@@ -805,76 +808,361 @@ fn discover_orca_bots(orca_bin: &Path) -> Vec<DiscoveredBot> {
     bots
 }
 
-/// Read-only scan of recent Codex sessions & project directories from `~/.codex/sessions/`.
-/// Reads ONLY the JSONL line-1 metadata header (`id`, `cwd`) — NEVER reads private conversation content.
+/// Sanitize a display title or project name discovered from local metadata.
+/// Strips control characters and rejects strings containing Unicode replacement chars (`\u{FFFD}`)
+/// or excessive garbled symbols so users never see mojibake in the project/session picker.
+fn sanitize_display_name(raw: &str) -> Option<String> {
+    if raw.contains('\u{FFFD}') {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    Some(compact.chars().take(120).collect())
+}
+
+fn normalize_path_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        raw.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn fallback_project_name_from_path(cwd: &str) -> String {
+    Path::new(cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(sanitize_display_name)
+        .or_else(|| sanitize_display_name(cwd))
+        .unwrap_or_else(|| "未命名项目".to_string())
+}
+
+/// Read-only parse of `~/.codex/session_index.jsonl` (`id`, `thread_name`, `updated_at` only).
+fn load_codex_session_titles(codex_dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let idx_path = codex_dir.join("session_index.jsonl");
+    let Ok(file) = File::open(&idx_path) else {
+        return map;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = val
+            .get("thread_name")
+            .or_else(|| val.get("title"))
+            .and_then(|v| v.as_str())
+            .and_then(sanitize_display_name);
+        if let Some(t) = title {
+            map.insert(id.to_string(), t);
+        }
+    }
+    map
+}
+
+#[derive(Debug, Default)]
+struct CodexProjectRegistry {
+    /// Normalized path -> user-facing custom project name (e.g. Chinese sidebar label).
+    labels_by_path: HashMap<String, String>,
+    /// Saved Codex projects (`name`, `path`, `updated_at` in unix seconds).
+    saved_projects: Vec<LocalProjectInfo>,
+}
+
+fn parse_local_projects_json(raw: &str, reg: &mut CodexProjectRegistry) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let entries: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Object(map) => map.values().collect(),
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        _ => return,
+    };
+    for entry in entries {
+        let label = entry
+            .get("name")
+            .or_else(|| entry.get("label"))
+            .and_then(|v| v.as_str())
+            .and_then(sanitize_display_name);
+        let updated_raw = entry
+            .get("updatedAt")
+            .or_else(|| entry.get("createdAt"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        // Codex stores timestamps in milliseconds; normalize to unix seconds.
+        let updated_secs = if updated_raw > 10_000_000_000 {
+            updated_raw / 1000
+        } else {
+            updated_raw
+        };
+        let roots = entry
+            .get("rootPaths")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for root_val in roots {
+            let Some(root_str) = root_val.as_str() else {
+                continue;
+            };
+            let norm = normalize_path_key(root_str);
+            if norm.is_empty() || !Path::new(&norm).is_dir() {
+                continue;
+            }
+            let display_name = label
+                .clone()
+                .unwrap_or_else(|| fallback_project_name_from_path(&norm));
+            reg.labels_by_path
+                .insert(norm.clone(), display_name.clone());
+            reg.saved_projects.push(LocalProjectInfo {
+                project_name: display_name,
+                path: norm,
+                last_used: updated_secs,
+            });
+        }
+    }
+}
+
+fn parse_workspace_root_labels_json(raw: &str, reg: &mut CodexProjectRegistry) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    for (root_str, label_val) in map {
+        let Some(label) = label_val.as_str().and_then(sanitize_display_name) else {
+            continue;
+        };
+        let norm = normalize_path_key(&root_str);
+        if !norm.is_empty() {
+            reg.labels_by_path.entry(norm).or_insert(label);
+        }
+    }
+}
+
+fn parse_saved_workspace_roots_json(raw: &str, reg: &mut CodexProjectRegistry) {
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    for item in arr {
+        let Some(root_str) = item.as_str() else {
+            continue;
+        };
+        let norm = normalize_path_key(root_str);
+        if norm.is_empty() || !Path::new(&norm).is_dir() {
+            continue;
+        }
+        let display_name = reg
+            .labels_by_path
+            .get(&norm)
+            .cloned()
+            .unwrap_or_else(|| fallback_project_name_from_path(&norm));
+        reg.saved_projects.push(LocalProjectInfo {
+            project_name: display_name,
+            path: norm,
+            last_used: 0,
+        });
+    }
+}
+
+/// Read-only load of Codex saved project names & paths from `.codex-global-state.sqlite`
+/// (with `.codex-global-state.json` fallback for older Codex builds).
+/// Reads ONLY project-list settings keys — NEVER reads conversation transcripts or credentials.
+fn load_codex_project_registry(codex_dir: &Path) -> CodexProjectRegistry {
+    let mut reg = CodexProjectRegistry::default();
+    let sqlite_path = codex_dir.join(".codex-global-state.sqlite");
+    let mut loaded_from_sqlite = false;
+    if sqlite_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &sqlite_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value FROM settings WHERE key = 'local-projects' \
+                 OR key LIKE '%electron-workspace-root-labels%' \
+                 OR key LIKE '%electron-saved-workspace-roots%'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    let mut raw_entries: Vec<(String, String)> = Vec::new();
+                    for row in rows.flatten() {
+                        raw_entries.push(row);
+                    }
+                    // Parse labels first, then local-projects (authoritative names), then saved roots.
+                    for (k, v) in &raw_entries {
+                        if k.contains("electron-workspace-root-labels") {
+                            parse_workspace_root_labels_json(v, &mut reg);
+                        }
+                    }
+                    for (k, v) in &raw_entries {
+                        if k == "local-projects" {
+                            parse_local_projects_json(v, &mut reg);
+                            loaded_from_sqlite = true;
+                        }
+                    }
+                    for (k, v) in &raw_entries {
+                        if k.contains("electron-saved-workspace-roots") {
+                            parse_saved_workspace_roots_json(v, &mut reg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !loaded_from_sqlite {
+        let json_path = codex_dir.join(".codex-global-state.json");
+        if let Ok(raw) = std::fs::read_to_string(&json_path) {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                for (k, v) in &map {
+                    if k.contains("electron-workspace-root-labels") {
+                        if let Ok(s) = serde_json::to_string(v) {
+                            parse_workspace_root_labels_json(&s, &mut reg);
+                        }
+                    }
+                }
+                if let Some(lp) = map.get("local-projects") {
+                    if let Ok(s) = serde_json::to_string(lp) {
+                        parse_local_projects_json(&s, &mut reg);
+                    }
+                }
+                for (k, v) in &map {
+                    if k.contains("electron-saved-workspace-roots") {
+                        if let Ok(s) = serde_json::to_string(v) {
+                            parse_saved_workspace_roots_json(&s, &mut reg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reg
+}
+
+/// Read-only scan of Codex projects & recent sessions under `~/.codex/`.
+/// Reads ONLY index metadata (`local-projects`, `session_index.jsonl`, and JSONL line-1 `id`/`cwd`)
+/// — NEVER reads private conversation content or credentials.
 pub fn discover_codex_context(max_sessions: usize) -> (Vec<LocalProjectInfo>, Vec<CodexSessionInfo>) {
     let Some(home) = dirs::home_dir() else {
         return (vec![], vec![]);
     };
-    let root = home.join(".codex").join("sessions");
-    if !root.is_dir() {
+    discover_codex_context_in(&home.join(".codex"), max_sessions)
+}
+
+fn discover_codex_context_in(
+    codex_dir: &Path,
+    max_sessions: usize,
+) -> (Vec<LocalProjectInfo>, Vec<CodexSessionInfo>) {
+    if !codex_dir.is_dir() {
         return (vec![], vec![]);
     }
 
-    let mut files: Vec<(PathBuf, i64)> = Vec::new();
-    collect_jsonl_files(&root, 4, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    let registry = load_codex_project_registry(codex_dir);
+    let session_titles = load_codex_session_titles(codex_dir);
+
+    let mut projects_by_path: HashMap<String, LocalProjectInfo> = HashMap::new();
+    for proj in registry.saved_projects {
+        let key = normalize_path_key(&proj.path);
+        projects_by_path
+            .entry(key)
+            .and_modify(|existing| {
+                if proj.last_used > existing.last_used {
+                    existing.last_used = proj.last_used;
+                }
+            })
+            .or_insert(proj);
+    }
 
     let mut sessions = Vec::new();
-    let mut projects = Vec::new();
-    let mut seen_cwds = HashSet::new();
+    let sessions_root = codex_dir.join("sessions");
+    if sessions_root.is_dir() {
+        let mut files: Vec<(PathBuf, i64)> = Vec::new();
+        collect_jsonl_files(&sessions_root, 4, &mut files);
+        files.sort_by(|a, b| b.1.cmp(&a.1));
 
-    for (path, mtime) in files.into_iter().take(max_sessions * 3) {
-        if sessions.len() >= max_sessions {
-            break;
-        }
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let mut first_line = String::new();
-        let mut reader = BufReader::new(file);
-        if reader.read_line(&mut first_line).is_err() || first_line.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&first_line) else {
-            continue;
-        };
-        let payload = val.get("payload").unwrap_or(&val);
-        let session_id = payload
-            .get("id")
-            .or_else(|| payload.get("session_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let cwd = payload
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        if let (Some(session_id), Some(cwd)) = (session_id, cwd) {
-            if !Path::new(&cwd).is_dir() {
+        for (path, mtime) in files.into_iter().take(max_sessions.saturating_mul(4).max(30)) {
+            let Ok(file) = File::open(&path) else {
+                continue;
+            };
+            let mut first_line = String::new();
+            let mut reader = BufReader::new(file);
+            if reader.read_line(&mut first_line).is_err() || first_line.is_empty() {
                 continue;
             }
-            let project_name = Path::new(&cwd)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&cwd)
-                .to_string();
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&first_line) else {
+                continue;
+            };
+            let payload = val.get("payload").unwrap_or(&val);
+            let session_id = payload
+                .get("id")
+                .or_else(|| payload.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let cwd = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
 
-            if seen_cwds.insert(cwd.clone()) {
-                projects.push(LocalProjectInfo {
-                    project_name: project_name.clone(),
-                    path: cwd.clone(),
-                    last_used: mtime,
-                });
+            if let (Some(session_id), Some(cwd)) = (session_id, cwd) {
+                let norm_cwd = normalize_path_key(&cwd);
+                if norm_cwd.is_empty() || !Path::new(&norm_cwd).is_dir() {
+                    continue;
+                }
+                let project_name = registry
+                    .labels_by_path
+                    .get(&norm_cwd)
+                    .cloned()
+                    .unwrap_or_else(|| fallback_project_name_from_path(&norm_cwd));
+
+                projects_by_path
+                    .entry(norm_cwd.clone())
+                    .and_modify(|existing| {
+                        if mtime > existing.last_used {
+                            existing.last_used = mtime;
+                        }
+                    })
+                    .or_insert_with(|| LocalProjectInfo {
+                        project_name: project_name.clone(),
+                        path: norm_cwd.clone(),
+                        last_used: mtime,
+                    });
+
+                if sessions.len() < max_sessions {
+                    let title = session_titles.get(&session_id).cloned();
+                    sessions.push(CodexSessionInfo {
+                        session_id,
+                        project_name,
+                        title,
+                        cwd: norm_cwd,
+                        updated_at: mtime,
+                    });
+                }
             }
-            sessions.push(CodexSessionInfo {
-                session_id,
-                project_name,
-                cwd,
-                updated_at: mtime,
-            });
         }
     }
+
+    let mut projects: Vec<LocalProjectInfo> = projects_by_path.into_values().collect();
+    projects.sort_by(|a, b| {
+        b.last_used
+            .cmp(&a.last_used)
+            .then_with(|| a.project_name.cmp(&b.project_name))
+    });
+    projects.truncate(50);
 
     (projects, sessions)
 }
@@ -1397,5 +1685,106 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             extract_npm_cmd_js_target(sample).as_deref(),
             Some(r"node_modules\@openai\codex\bin\codex.js")
         );
+    }
+
+    #[test]
+    fn codex_discovery_reads_chinese_project_names_session_titles_and_sanitizes_mojibake() {
+        let tmp = std::env::temp_dir().join(format!(
+            "am-codex-disc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let codex_dir = tmp.join(".codex");
+        let sessions_dir = codex_dir.join("sessions").join("2026");
+        let proj_a = tmp.join("Selce");
+        let proj_b = tmp.join("OtherProj");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        // Populate read-only .codex-global-state.sqlite with Chinese project names
+        let db_path = codex_dir.join(".codex-global-state.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))",
+                [],
+            )
+            .unwrap();
+            let local_projects = serde_json::json!({
+                "p1": {
+                    "id": "p1",
+                    "name": "赛尔斯硬件研发",
+                    "rootPaths": [proj_a.to_string_lossy()],
+                    "createdAt": 1700000000000_i64,
+                    "updatedAt": 1700000100000_i64
+                },
+                "p2": {
+                    "id": "p2",
+                    "name": "独立中文项目",
+                    "rootPaths": [proj_b.to_string_lossy()],
+                    "createdAt": 1700000000000_i64,
+                    "updatedAt": 1700000050000_i64
+                }
+            });
+            conn.execute(
+                "INSERT INTO settings (scope, key, value) VALUES ('global', 'local-projects', ?1)",
+                [local_projects.to_string()],
+            )
+            .unwrap();
+        }
+
+        // Populate session_index.jsonl with Chinese title
+        std::fs::write(
+            codex_dir.join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": "01a272-test-uuid",
+                    "thread_name": "排查跨区会议室连通性",
+                    "updated_at": "2026-12-23T12:00:00Z"
+                })
+            ),
+        )
+        .unwrap();
+
+        // Populate 1 session JSONL file for proj_a only (proj_b has no recent session yet!)
+        std::fs::write(
+            sessions_dir.join("rollout-test.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "payload": {
+                        "id": "01a272-test-uuid",
+                        "cwd": proj_a.to_string_lossy()
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let (projects, sessions) = discover_codex_context_in(&codex_dir, 15);
+        // Both saved projects appear with their Chinese labels, even though proj_b had no session file!
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().any(|p| p.project_name == "赛尔斯硬件研发"));
+        assert!(projects.iter().any(|p| p.project_name == "独立中文项目"));
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].project_name, "赛尔斯硬件研发");
+        assert_eq!(
+            sessions[0].title.as_deref(),
+            Some("排查跨区会议室连通性")
+        );
+
+        // Sanitizer blocks replacement-char mojibake & strips control chars
+        assert_eq!(sanitize_display_name("bad\u{FFFD}name"), None);
+        assert_eq!(
+            sanitize_display_name("  正常\n项目\t名  ").as_deref(),
+            Some("正常 项目 名")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

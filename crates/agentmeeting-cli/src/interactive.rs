@@ -159,6 +159,13 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 } => {
                     println!("\n✏️ 成员「{old_name}」已改名为「{new_name}」");
                 }
+                RoomEvent::RoomRenamed {
+                    old_topic,
+                    new_topic,
+                    changed_by,
+                } => {
+                    println!("\n📝 {changed_by} 将会议名称由「{old_topic}」修改为「{new_topic}」");
+                }
                 RoomEvent::RoomClosed { reason } => {
                     println!("\n🛑 会议已结束：{reason}");
                     break;

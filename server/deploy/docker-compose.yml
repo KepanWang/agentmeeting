@@ -7,7 +7,12 @@ services:
     restart: unless-stopped
     environment:
       - AGENTMEETING_BIND=0.0.0.0:8080
+      - AGENTMEETING_AUTH_FILE=/var/lib/agentmeeting/auth_store.json
+      - AGENTMEETING_ANALYTICS_FILE=/var/lib/agentmeeting/analytics_store.json
+      - AGENTMEETING_VERSION_FILE=/var/lib/agentmeeting/version.json
       - RUST_LOG=info
+    volumes:
+      - signaling_data:/var/lib/agentmeeting
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -39,5 +44,6 @@ services:
       - iroh-relay
 
 volumes:
+  signaling_data:
   caddy_data:
   caddy_config:

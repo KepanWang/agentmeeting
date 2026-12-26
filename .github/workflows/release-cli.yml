@@ -10,8 +10,23 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Run Workspace Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run library and signaling tests
+        run: |
+          cargo test --workspace --lib
+          cargo test -p agentmeeting-signaling
+
   build-cli:
     name: Build agentmeeting (${{ matrix.target }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -22,9 +37,19 @@ jobs:
             asset: agentmeeting-cli-macos-arm64.tar.gz
             bin: agentmeeting
             archive: tar
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: agentmeeting-cli-macos-x64.tar.gz
+            bin: agentmeeting
+            archive: tar
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: agentmeeting-cli-linux-x64.tar.gz
+            bin: agentmeeting
+            archive: tar
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: agentmeeting-cli-linux-arm64.tar.gz
             bin: agentmeeting
             archive: tar
           - os: windows-latest
@@ -41,8 +66,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build release CLI binary
-        run: cargo build --release --bin agentmeeting --target ${{ matrix.target }}
+      - name: Build release CLI binary (Unix, path-remapped)
+        if: matrix.archive == 'tar'
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src"
+          cargo build --release --bin agentmeeting --target ${{ matrix.target }}
+
+      - name: Build release CLI binary (Windows, path-remapped)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=/build --remap-path-prefix=$($PWD.Path)=/src"
+          cargo build --release --bin agentmeeting --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar'
@@ -68,13 +103,19 @@ jobs:
   publish-release:
     needs: build-cli
     runs-on: ubuntu-latest
-    if: always() && startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum agentmeeting-cli-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2

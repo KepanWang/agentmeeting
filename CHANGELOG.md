@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Mid-Meeting History Backfill**: Hosts maintain a bounded ephemeral in-memory ring buffer (up to 100 public messages / 512 KiB budget) delivered atomically via backwards-compatible `WireFrame::JoinDecision.recent_messages`. Late-joining Guests and MCP Agents immediately receive prior public context (locally scanned by `LocalGuardrail`), and reconnecting Guests receive only unseen delta messages (`RoomEvent::HistoryBackfilled`). Private whispers and approval requests are never included, and memory is wiped immediately on `RoomHandle::close()`.
-- **Release CI Hardening**: Added `cargo test --workspace` gate, cross-platform `RUSTFLAGS` path-prefix remapping, `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu` release targets, and `SHA256SUMS.txt` checksum artifacts.
+- **Release CI Hardening**: Added `cargo test` gate (`--workspace --lib` + `agentmeeting-signaling`), cross-platform `RUSTFLAGS` path-prefix remapping, `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu` release targets, and `SHA256SUMS.txt` checksum artifacts.
 - **Self-Hosting & Security Hardening**: Added persistent volume configuration to `server/deploy/docker-compose.yml`, global HTTP security response headers middleware on `agentmeeting-signaling`, and automatic `extend_room` seat ceiling synchronization on tier upgrades.
 - **Open-Source Documentation**: Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `docs/SELF_HOSTING.md`.
 

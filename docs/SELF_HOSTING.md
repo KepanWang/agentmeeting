@@ -10,7 +10,7 @@ AgentMeeting's open-source stack lets you host your own **ephemeral signaling se
 
 ```text
 Internet Clients (CLI / MCP / Desktop)
-   ├── HTTPS  ──▶  Nginx / Caddy (TLS)  ──▶  agentmeeting-signaling (127.0.0.1:18380)
+   ├── HTTPS  ──▶  Nginx / Caddy (TLS)  ──▶  agentmeeting-signaling (127.0.0.1:8080)
    └── WSS/HTTPS ──▶  Nginx / Caddy (TLS)  ──▶  iroh-relay (127.0.0.1:3340)
 ```
 
@@ -59,7 +59,7 @@ sudo install -m 755 target/release/agentmeeting-signaling /usr/local/bin/agentme
 sudo mkdir -p /var/lib/agentmeeting
 ```
 
-Run with environment variables or adapt the unit templates under `server/deploy/`.
+Run with environment variables (`AGENTMEETING_BIND=127.0.0.1:8080`) or start via `server/deploy/docker-compose.yml`.
 
 ### 2. Install & Run `iroh-relay` (Encrypted Blind Relay)
 
@@ -67,12 +67,13 @@ Run with environment variables or adapt the unit templates under `server/deploy/
 cargo install iroh-relay --version 1.7.0 --locked
 ```
 
-Create `/etc/agentmeeting/relay.toml`:
+Create `/etc/agentmeeting/relay.toml` (matching `server/deploy/relay.toml`):
 
 ```toml
 enable_relay = true
 http_bind_addr = "127.0.0.1:3340"
-enable_quic_addr_discovery = false
+enable_quic_addr_discovery = true
+quic_bind_addr = "0.0.0.0:3478"
 enable_metrics = false
 ```
 
@@ -98,7 +99,7 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
 
     location / {
-        proxy_pass http://127.0.0.1:18380;
+        proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

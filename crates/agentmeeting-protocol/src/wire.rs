@@ -398,6 +398,11 @@ mod tests {
             "max_turns": 50
         }"#;
         let parsed: WireFrame = serde_json::from_str(legacy_json).expect("legacy json parses");
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !reserialized.contains("recent_messages"),
+            "empty recent_messages must be omitted on the wire for backwards compatibility"
+        );
         match parsed {
             WireFrame::JoinDecision {
                 accepted,

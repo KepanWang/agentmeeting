@@ -833,10 +833,12 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
     };
 
     let room = RoomHandle::join_guest(cfg).await?;
-    let status = room.status().await;
+    // Subscribe immediately after join_guest so no live DeliverMessage is missed while building response.
+    let managed = spawn_room_inbox(room);
+    let status = managed.handle.status().await;
     let owner_bound = status.local_owner_id.is_some();
     let room_context = build_room_context(&status, &member_name);
-    let backfilled = room.backfilled_messages().await;
+    let backfilled = managed.handle.backfilled_messages().await;
     let recent_messages_json: Vec<Value> = backfilled
         .iter()
         .rev()
@@ -853,11 +855,15 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
                 "trust_level": bm.trust_level,
                 "content": truncate_excerpt(&bm.message.content, 2000),
                 "timestamp": bm.message.timestamp,
-                "inbound_guardrail": bm.inbound_guardrail,
+                "inbound_guardrail": {
+                    "direction": bm.inbound_guardrail.direction,
+                    "allowed": bm.inbound_guardrail.allowed,
+                    "findings": bm.inbound_guardrail.findings,
+                    "processed_locally": bm.inbound_guardrail.processed_locally,
+                },
             })
         })
         .collect();
-    let managed = spawn_room_inbox(room);
     if !backfilled.is_empty() {
         let mut hist = managed.message_history.lock().await;
         for bm in &backfilled {

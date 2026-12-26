@@ -2285,6 +2285,10 @@ async fn attempt_guest_reconnect(
                     });
                 }
             }
+            if inner.closed.load(Ordering::Relaxed) {
+                dial.close(0u32.into(), b"guest_closed");
+                return Err(GuestReconnectError::Permanent("会议已关闭".to_string()));
+            }
             if !recent_messages.is_empty() {
                 let prev_seq = inner.last_seen_seq.load(Ordering::Relaxed);
                 let missed_raw: Vec<ChatMessage> = recent_messages
@@ -2302,29 +2306,39 @@ async fn attempt_guest_reconnect(
                     if let Some(max_seq) = delta_pairs.iter().map(|(m, _)| m.message.seq).max() {
                         inner.last_seen_seq.fetch_max(max_seq, Ordering::Relaxed);
                     }
+                    let mut emit_delta = false;
                     {
                         let mut cache = inner.recent_messages.write().await;
-                        cache.extend(delta_pairs.iter().cloned());
-                        let mut total_bytes: usize = cache.iter().map(|(_, b)| *b).sum();
-                        while cache.len() > HISTORY_MAX_MESSAGES
-                            || total_bytes > HISTORY_MAX_TOTAL_BYTES
-                        {
-                            if let Some((_, b)) = cache.first() {
-                                total_bytes = total_bytes.saturating_sub(*b);
-                                cache.remove(0);
-                            } else {
-                                break;
+                        if !inner.closed.load(Ordering::Relaxed) {
+                            cache.extend(delta_pairs.iter().cloned());
+                            let mut total_bytes: usize = cache.iter().map(|(_, b)| *b).sum();
+                            while cache.len() > HISTORY_MAX_MESSAGES
+                                || total_bytes > HISTORY_MAX_TOTAL_BYTES
+                            {
+                                if let Some((_, b)) = cache.first() {
+                                    total_bytes = total_bytes.saturating_sub(*b);
+                                    cache.remove(0);
+                                } else {
+                                    break;
+                                }
                             }
+                            emit_delta = true;
                         }
                     }
-                    let delta: Vec<BackfilledMessage> =
-                        delta_pairs.into_iter().map(|(m, _)| m).collect();
-                    if !delta.is_empty() {
-                        let _ = inner
-                            .events_tx
-                            .send(RoomEvent::HistoryBackfilled { messages: delta });
+                    if emit_delta {
+                        let delta: Vec<BackfilledMessage> =
+                            delta_pairs.into_iter().map(|(m, _)| m).collect();
+                        if !delta.is_empty() {
+                            let _ = inner
+                                .events_tx
+                                .send(RoomEvent::HistoryBackfilled { messages: delta });
+                        }
                     }
                 }
+            }
+            if inner.closed.load(Ordering::Relaxed) {
+                dial.close(0u32.into(), b"guest_closed");
+                return Err(GuestReconnectError::Permanent("会议已关闭".to_string()));
             }
             *inner.active_conn.lock().await = Some(dial);
             Ok((send_stream, recv_stream))

@@ -166,6 +166,40 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 } => {
                     println!("\n📝 {changed_by} 将会议名称由「{old_topic}」修改为「{new_topic}」");
                 }
+                RoomEvent::HistoryBackfilled { messages } => {
+                    if !messages.is_empty() {
+                        println!("\n🕘 已同步断线期间的 {} 条公开消息：", messages.len());
+                        for bm in messages {
+                            {
+                                let excerpt: String = bm.message.content.chars().take(120).collect();
+                                history_rx.lock().await.insert(
+                                    bm.message.seq,
+                                    QuotedMessage {
+                                        seq: bm.message.seq,
+                                        msg_id: bm.message.msg_id.clone(),
+                                        sender_name: bm.message.sender_name.clone(),
+                                        excerpt,
+                                    },
+                                );
+                            }
+                            println!(
+                                "  [#{seq}] {name}: {content}",
+                                seq = bm.message.seq,
+                                name = bm.message.sender_name,
+                                content = bm.message.content
+                            );
+                            if !bm.inbound_guardrail.findings.is_empty() {
+                                println!(
+                                    "    ⚠️ [本机离线入站告警 · 未上传云端] 发现 {} 项风险：",
+                                    bm.inbound_guardrail.findings.len()
+                                );
+                                for f in &bm.inbound_guardrail.findings {
+                                    println!("       - ({:?}) {}: {}", f.severity, f.message, f.preview);
+                                }
+                            }
+                        }
+                    }
+                }
                 RoomEvent::RoomClosed { reason } => {
                     println!("\n🛑 会议已结束：{reason}");
                     break;

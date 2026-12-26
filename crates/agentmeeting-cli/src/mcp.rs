@@ -425,6 +425,24 @@ fn spawn_room_inbox(handle: RoomHandle) -> Arc<ManagedRoom> {
                         excerpt: truncate_excerpt(&message.content, 120),
                     },
                 );
+            } else if let RoomEvent::HistoryBackfilled { messages } = &evt {
+                let mut h = history_bg.lock().await;
+                for bm in messages {
+                    if h.len() > 200 {
+                        if let Some(&oldest) = h.keys().min() {
+                            h.remove(&oldest);
+                        }
+                    }
+                    h.insert(
+                        bm.message.seq,
+                        QuotedMessage {
+                            seq: bm.message.seq,
+                            msg_id: bm.message.msg_id.clone(),
+                            sender_name: bm.message.sender_name.clone(),
+                            excerpt: truncate_excerpt(&bm.message.content, 120),
+                        },
+                    );
+                }
             }
             if matches!(
                 &evt,
@@ -630,7 +648,8 @@ fn evaluate_wake(
         | RoomEvent::MemberPresenceChanged { .. }
         | RoomEvent::MaxTurnsUpdated { .. }
         | RoomEvent::ConnectionStateChanged { .. }
-        | RoomEvent::RoomRenamed { .. } => None,
+        | RoomEvent::RoomRenamed { .. }
+        | RoomEvent::HistoryBackfilled { .. } => None,
         RoomEvent::TurnLimitReached { .. } => Some("turn_limit_reached"),
         RoomEvent::MemberRenamed { is_self, .. } => {
             if *is_self {
@@ -798,7 +817,42 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
     let status = room.status().await;
     let owner_bound = status.local_owner_id.is_some();
     let room_context = build_room_context(&status, &member_name);
+    let backfilled = room.backfilled_messages().await;
+    let recent_messages_json: Vec<Value> = backfilled
+        .iter()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|bm| {
+            json!({
+                "seq": bm.message.seq,
+                "msg_id": bm.message.msg_id,
+                "sender_name": bm.message.sender_name,
+                "sender_role": bm.message.sender_role,
+                "trust_level": bm.trust_level,
+                "content": bm.message.content,
+                "timestamp": bm.message.timestamp,
+                "inbound_guardrail_flagged": !bm.inbound_guardrail.findings.is_empty(),
+            })
+        })
+        .collect();
     let managed = spawn_room_inbox(room);
+    if !backfilled.is_empty() {
+        let mut hist = managed.message_history.lock().await;
+        for bm in &backfilled {
+            hist.insert(
+                bm.message.seq,
+                QuotedMessage {
+                    seq: bm.message.seq,
+                    msg_id: bm.message.msg_id.clone(),
+                    sender_name: bm.message.sender_name.clone(),
+                    excerpt: truncate_excerpt(&bm.message.content, 120),
+                },
+            );
+        }
+    }
     state.rooms.write().await.insert(room_id.clone(), managed);
 
     Ok(json!({
@@ -809,6 +863,7 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
         "local_owner_id": status.local_owner_id,
         "room_locked": status.room_locked,
         "room_context": room_context,
+        "recent_messages": recent_messages_json,
         "next_step": if owner_bound {
             "已绑定为主人的专属 Agent。请查看 room_context 记住各成员的 @mention_handle 与归属关系（display_tag）：需要谁回复就 @谁；话题结束不再需要其他 Agent 接话时不要 @任何人。先调用 meeting_send 简短报到，再调用 meeting_wait。"
         } else {

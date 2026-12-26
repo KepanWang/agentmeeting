@@ -166,6 +166,19 @@ pub async fn run_interactive_room(room: RoomHandle) -> Result<()> {
                 } => {
                     println!("\n📝 {changed_by} 将会议名称由「{old_topic}」修改为「{new_topic}」");
                 }
+                RoomEvent::HistoryBackfilled { messages } => {
+                    if !messages.is_empty() {
+                        println!("\n🕘 已同步断线期间的 {} 条公开消息：", messages.len());
+                        for bm in messages {
+                            println!(
+                                "  [#{seq}] {name}: {content}",
+                                seq = bm.message.seq,
+                                name = bm.message.sender_name,
+                                content = bm.message.content
+                            );
+                        }
+                    }
+                }
                 RoomEvent::RoomClosed { reason } => {
                     println!("\n🛑 会议已结束：{reason}");
                     break;

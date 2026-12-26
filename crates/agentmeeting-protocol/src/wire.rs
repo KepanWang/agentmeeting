@@ -258,6 +258,10 @@ pub enum WireFrame {
         room_locked: bool,
         turns_used: u32,
         max_turns: u32,
+        /// Bounded snapshot of recent public room messages for mid-meeting history backfill
+        /// (NEVER includes private whispers or approval requests; backwards-compatible via serde default).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent_messages: Vec<ChatMessage>,
     },
     /// Client -> Host submission of a new public message.
     SendMessage {
@@ -379,5 +383,70 @@ mod tests {
     fn extracts_chinese_and_ascii_mentions() {
         let mentions = extract_mentions("@双方Agent 请按 5 万预算出方案，@WorkBuddy 负责汇总！");
         assert_eq!(mentions, vec!["双方Agent", "WorkBuddy"]);
+    }
+
+    #[test]
+    fn join_decision_recent_messages_is_backwards_compatible() {
+        // Legacy v0.6.3 JoinDecision payload without `recent_messages` must deserialize cleanly.
+        let legacy_json = r#"{
+            "type": "join_decision",
+            "accepted": true,
+            "member_id": "m-1",
+            "members": [],
+            "room_locked": false,
+            "turns_used": 2,
+            "max_turns": 50
+        }"#;
+        let parsed: WireFrame = serde_json::from_str(legacy_json).expect("legacy json parses");
+        match parsed {
+            WireFrame::JoinDecision {
+                accepted,
+                recent_messages,
+                ..
+            } => {
+                assert!(accepted);
+                assert!(recent_messages.is_empty());
+            }
+            other => panic!("expected JoinDecision, got {other:?}"),
+        }
+
+        // New JoinDecision with recent_messages round-trips cleanly.
+        let frame = WireFrame::JoinDecision {
+            accepted: true,
+            member_id: Some("m-2".into()),
+            owner_id: None,
+            issued_owner_token: None,
+            reconnect_token: None,
+            reason: None,
+            members: vec![],
+            room_locked: false,
+            turns_used: 1,
+            max_turns: 50,
+            recent_messages: vec![ChatMessage {
+                seq: 1,
+                msg_id: "msg-1".into(),
+                sender_id: "m-host".into(),
+                sender_name: "Alice".into(),
+                sender_role: SenderRole::Human,
+                sender_owner_id: None,
+                sender_owner_name: None,
+                content: "Welcome to the sync!".into(),
+                mentions: vec![],
+                reply_to: None,
+                a2a_task_id: None,
+                attachments: vec![],
+                timestamp: 1_700_000_000,
+            }],
+        };
+        let raw = serde_json::to_string(&frame).unwrap();
+        let decoded: WireFrame = serde_json::from_str(&raw).unwrap();
+        match decoded {
+            WireFrame::JoinDecision { recent_messages, .. } => {
+                assert_eq!(recent_messages.len(), 1);
+                assert_eq!(recent_messages[0].seq, 1);
+                assert_eq!(recent_messages[0].content, "Welcome to the sync!");
+            }
+            other => panic!("expected JoinDecision, got {other:?}"),
+        }
     }
 }

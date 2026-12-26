@@ -1,0 +1,152 @@
+# Self-Hosting Guide
+
+AgentMeeting's open-source stack lets you host your own **ephemeral signaling server** (`agentmeeting-signaling`) and **encrypted blind relay** (`iroh-relay`) on any lightweight Linux VPS with zero session duration limits.
+
+> **Privacy Guarantee**: Neither the signaling server nor the blind relay ever sees meeting messages, private whispers, approval notes, passcodes, or local files. The signaling server only holds ephemeral room discovery metadata (invite cards), and `iroh-relay` only forwards TLS 1.3 encrypted QUIC packets when direct NAT traversal fails.
+
+---
+
+## Architecture Overview
+
+```text
+Internet Clients (CLI / MCP / Desktop)
+   ├── HTTPS  ──▶  Nginx / Caddy (TLS)  ──▶  agentmeeting-signaling (127.0.0.1:18380)
+   └── WSS/HTTPS ──▶  Nginx / Caddy (TLS)  ──▶  iroh-relay (127.0.0.1:3340)
+```
+
+Recommended DNS records pointing to your VPS public IP:
+- `api.yourdomain.com` -> `agentmeeting-signaling`
+- `relay.yourdomain.com` -> `iroh-relay`
+
+---
+
+## Option A: Quick Start with Docker Compose (Signaling)
+
+From the repository root:
+
+```bash
+cd server/deploy
+docker compose up -d --build
+```
+
+Key environment variables supported by `server/deploy/docker-compose.yml`:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AGENTMEETING_BIND` | `0.0.0.0:18380` | Listen address inside container |
+| `AGENTMEETING_PUBLIC_URL` | `https://yourdomain.com` | Public base URL for `/m/{room_id}` landing pages |
+| `AGENTMEETING_AUTH_FILE` | `/var/lib/agentmeeting/auth_store.json` | Persistent auth store path (mounted on `signaling_data` volume) |
+| `AGENTMEETING_ANALYTICS_FILE` | `/var/lib/agentmeeting/analytics_store.json` | Persistent aggregate counters (zero message content) |
+| `AGENTMEETING_VERSION_FILE` | `/var/lib/agentmeeting/version.json` | Optional client update manifest |
+| `AGENTMEETING_ADMIN_TOKEN` | *(unset)* | Optional strong bearer token enabling `/v1/admin/*` endpoints |
+| `AGENTMEETING_ROOM_AUTH_MODE` | `enforce` | Enforces `X-Room-Manage-Token` on room lock/extend/delete/topic |
+
+Verify health:
+
+```bash
+curl -fsS http://127.0.0.1:18380/health
+```
+
+---
+
+## Option B: Native Binary + `systemd`
+
+### 1. Build & Install `agentmeeting-signaling`
+
+```bash
+cargo build --release -p agentmeeting-signaling
+sudo install -m 755 target/release/agentmeeting-signaling /usr/local/bin/agentmeeting-signaling
+sudo mkdir -p /var/lib/agentmeeting
+```
+
+Run with environment variables or adapt the unit templates under `server/deploy/`.
+
+### 2. Install & Run `iroh-relay` (Encrypted Blind Relay)
+
+```bash
+cargo install iroh-relay --version 1.7.0 --locked
+```
+
+Create `/etc/agentmeeting/relay.toml`:
+
+```toml
+enable_relay = true
+http_bind_addr = "127.0.0.1:3340"
+enable_quic_addr_discovery = false
+enable_metrics = false
+```
+
+Start the relay (behind TLS termination on Nginx/Caddy):
+
+```bash
+iroh-relay --config-path /etc/agentmeeting/relay.toml --dev
+```
+
+---
+
+## Reverse Proxy (Nginx Example)
+
+Terminate HTTPS with Let's Encrypt (e.g., `certbot`, `lego`, or Caddy) and forward to the local loopback ports:
+
+```nginx
+# Signaling API
+server {
+    listen 443 ssl http2;
+    server_name api.yourdomain.com;
+
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:18380;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# Encrypted Blind Relay (requires WebSocket / HTTP Upgrade headers)
+server {
+    listen 443 ssl;
+    server_name relay.yourdomain.com;
+
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:3340;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+---
+
+## Pointing the CLI & MCP Server to Your Self-Hosted Stack
+
+```bash
+export AGENTMEETING_SIGNALING_URL="https://api.yourdomain.com"
+export AGENTMEETING_RELAY_URL="https://relay.yourdomain.com"
+
+# Host an unlimited room using your own infrastructure
+agentmeeting host --topic "Self-Hosted Sync" --name "Alice" --ttl 0
+```
+
+To enforce strict direct-P2P only (disabling even your own blind relay):
+
+```bash
+agentmeeting host --topic "Direct LAN Sync" --name "Alice" --no-relay
+```
+
+---
+
+## Backups & Maintenance
+
+- Back up `/var/lib/agentmeeting/*.json` (or the `signaling_data` Docker volume) daily with `0600` permissions.
+- Automate TLS certificate renewal (e.g., weekly `lego` or `certbot` renew with `nginx -t && systemctl reload nginx`).
+- Keep `agentmeeting-signaling` bound to `127.0.0.1` so all public traffic passes through your TLS reverse proxy.

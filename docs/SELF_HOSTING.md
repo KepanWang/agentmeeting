@@ -34,7 +34,7 @@ Key environment variables supported by `server/deploy/docker-compose.yml`:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGENTMEETING_BIND` | `0.0.0.0:8080` | Listen address inside container (mapped to `127.0.0.1:8080` in Compose) |
-| `AGENTMEETING_PUBLIC_URL` | `https://yourdomain.com` | Public base URL for `/m/{room_id}` landing pages |
+| `AGENTMEETING_PUBLIC_BASE_URL` | *(unset in Compose; server defaults to `https://api.agentmeeting.panketech.com`)* | Public HTTPS base URL for email verification & password-reset links when SMTP is enabled |
 | `AGENTMEETING_AUTH_FILE` | `/var/lib/agentmeeting/auth_store.json` | Persistent auth store path (mounted on `signaling_data` volume) |
 | `AGENTMEETING_ANALYTICS_FILE` | `/var/lib/agentmeeting/analytics_store.json` | Persistent aggregate counters (zero message content) |
 | `AGENTMEETING_VERSION_FILE` | `/var/lib/agentmeeting/version.json` | Optional client update manifest |
@@ -67,7 +67,7 @@ Run with environment variables (`AGENTMEETING_BIND=127.0.0.1:8080`) or start via
 cargo install iroh-relay --version 1.7.0 --locked
 ```
 
-Create `/etc/agentmeeting/relay.toml` (matching `server/deploy/relay.toml`):
+Create `/etc/agentmeeting/relay.toml` (adapted from `server/deploy/relay.toml` to bind loopback `127.0.0.1:3340` behind Nginx):
 
 ```toml
 enable_relay = true

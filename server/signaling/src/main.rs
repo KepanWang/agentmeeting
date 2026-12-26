@@ -816,6 +816,27 @@ fn load_version_manifest() -> ClientVersionManifest {
         .unwrap_or_default()
 }
 
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    if !headers.contains_key("x-content-type-options") {
+        headers.insert(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+    if !headers.contains_key("x-frame-options") {
+        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    }
+    if !headers.contains_key("referrer-policy") {
+        headers.insert(
+            "referrer-policy",
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+    }
+    resp
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_page))
@@ -847,6 +868,7 @@ fn build_router(state: AppState) -> Router {
             state.clone(),
             rate_limit_middleware,
         ))
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -2502,7 +2524,7 @@ async fn extend_room(
         )
             .into_response();
     };
-    let (max_ttl, _) = tier_limits(&user.tier);
+    let (max_ttl, max_seats) = tier_limits(&user.tier);
     let now = Utc::now().timestamp();
     let mut rooms = state.rooms.write().await;
     let Some(rec) = rooms.get_mut(&room_id) else {
@@ -2536,10 +2558,23 @@ async fn extend_room(
         // Only bind permanent ownership when a valid X-Room-Manage-Token was actually verified!
         rec.owner_user_id = Some(user.id.clone());
     }
+    let (_, prev_tier_max_seats) = tier_limits(&rec.owner_tier);
     let target_expires_at = rec.created_at + max_ttl;
     let prev = rec.card.expires_at;
+    let mut upgraded = false;
     if target_expires_at > rec.card.expires_at {
         rec.card.expires_at = target_expires_at;
+        upgraded = true;
+    }
+    if max_seats > prev_tier_max_seats {
+        // Raise max_members automatically if the room was capped at the previous tier ceiling
+        // (preserves intentionally smaller 1v1 rooms like max_members=2).
+        if rec.card.max_members == prev_tier_max_seats {
+            rec.card.max_members = max_seats;
+        }
+        upgraded = true;
+    }
+    if upgraded {
         rec.owner_tier = user.tier.clone();
     }
     let effective = rec.card.expires_at;
@@ -2547,9 +2582,12 @@ async fn extend_room(
         StatusCode::OK,
         Json(serde_json::json!({
             "extended": effective > prev,
+            "upgraded": upgraded,
             "room_id": room_id,
             "tier": rec.owner_tier,
             "expires_at": effective,
+            "max_members": rec.card.max_members,
+            "max_seats": max_seats,
             "added_secs": (effective - prev).max(0),
         })),
     )
@@ -4133,5 +4171,174 @@ mod tests {
                 "unrelated users must remain intact after surgical rollback"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn extend_room_upgrades_seat_ceiling_and_router_sets_security_headers() {
+        let dir = std::env::temp_dir().join(format!("am-batch1-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::load(
+            dir.join("auth.json"),
+            dir.join("analytics.json"),
+            None,
+            RoomAuthMode::Enforce,
+        )
+        .unwrap();
+
+        let now_ts = Utc::now().timestamp();
+        let token = "am_test_pro_upgrade_tok".to_string();
+        let token_hash = hash_session_token(&token);
+        {
+            let mut g = state.auth.write().await;
+            g.users_by_email.insert(
+                "pro@example.com".into(),
+                StoredUser {
+                    id: "u_pro".into(),
+                    email: "pro@example.com".into(),
+                    display_name: "Pro".into(),
+                    salt: String::new(),
+                    password_hash: "$argon2id$dummy".into(),
+                    password_algo: "argon2id".into(),
+                    tier: "pro".into(),
+                    email_verified_at: Some(now_ts),
+                    created_at: now_ts,
+                },
+            );
+            g.sessions_by_hash.insert(
+                token_hash,
+                StoredSession {
+                    user_id: "u_pro".into(),
+                    email: "pro@example.com".into(),
+                    created_at: now_ts,
+                    expires_at: now_ts + 3600,
+                },
+            );
+        }
+
+        // Create an anonymous room capped at 4 seats, plus a 1v1 room (2 seats).
+        let manage_tok_4 = "rmt_seat_cap_room_4";
+        let manage_tok_2 = "rmt_seat_cap_room_2";
+        {
+            let mut rooms = state.rooms.write().await;
+            let make_card = |id: &str, max_members: u16| InviteCard {
+                version: 1,
+                room_id: id.into(),
+                topic: "Upgrade test".into(),
+                host_name: "Host".into(),
+                host_endpoint_id: "ep1".into(),
+                direct_addrs: vec![],
+                relay_url: None,
+                signaling_url: None,
+                expires_at: now_ts + 600,
+                require_passcode: false,
+                max_members,
+                max_turns: 50,
+            };
+            rooms.insert(
+                "am-cap4-0001".into(),
+                RoomRecord {
+                    card: make_card("am-cap4-0001", 4),
+                    locked: false,
+                    created_at: now_ts,
+                    owner_tier: "anonymous".into(),
+                    owner_user_id: None,
+                    manage_token_hash: hash_manage_token(manage_tok_4),
+                },
+            );
+            rooms.insert(
+                "am-cap2-0002".into(),
+                RoomRecord {
+                    card: make_card("am-cap2-0002", 2),
+                    locked: false,
+                    created_at: now_ts,
+                    owner_tier: "anonymous".into(),
+                    owner_user_id: None,
+                    manage_token_hash: hash_manage_token(manage_tok_2),
+                },
+            );
+        }
+
+        // Extend 4-seat room as Pro -> max_members lifts to 12.
+        let mut h4 = HeaderMap::new();
+        h4.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        h4.insert("x-room-manage-token", HeaderValue::from_static(manage_tok_4));
+        let r4 = extend_room(State(state.clone()), h4, Path("am-cap4-0001".into()))
+            .await
+            .into_response();
+        assert_eq!(r4.status(), StatusCode::OK);
+        {
+            let rooms = state.rooms.read().await;
+            let rec = &rooms["am-cap4-0001"];
+            assert_eq!(rec.owner_tier, "pro");
+            assert_eq!(rec.card.max_members, 12);
+        }
+
+        // Extend 2-seat 1v1 room as Pro -> preserves explicit 2 seats.
+        let mut h2 = HeaderMap::new();
+        h2.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        h2.insert("x-room-manage-token", HeaderValue::from_static(manage_tok_2));
+        let r2 = extend_room(State(state.clone()), h2, Path("am-cap2-0002".into()))
+            .await
+            .into_response();
+        assert_eq!(r2.status(), StatusCode::OK);
+        {
+            let rooms = state.rooms.read().await;
+            let rec = &rooms["am-cap2-0002"];
+            assert_eq!(rec.owner_tier, "pro");
+            assert_eq!(rec.card.max_members, 2);
+        }
+
+        // Upgrade user from Pro -> Team and extend again -> lifts 12 -> 32 even when TTL is unchanged.
+        {
+            let mut g = state.auth.write().await;
+            g.users_by_email.get_mut("pro@example.com").unwrap().tier = "team".into();
+        }
+        let mut h4_team = HeaderMap::new();
+        h4_team.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        h4_team.insert("x-room-manage-token", HeaderValue::from_static(manage_tok_4));
+        let r4_team = extend_room(State(state.clone()), h4_team, Path("am-cap4-0001".into()))
+            .await
+            .into_response();
+        assert_eq!(r4_team.status(), StatusCode::OK);
+        {
+            let rooms = state.rooms.read().await;
+            let rec = &rooms["am-cap4-0001"];
+            assert_eq!(rec.owner_tier, "team");
+            assert_eq!(rec.card.max_members, 32);
+        }
+
+        // Verify global security headers on /health and preservation of no-referrer on /verify-email.
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        async fn raw_http_get(addr: SocketAddr, path: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).to_lowercase()
+        }
+        let h_raw = raw_http_get(addr, "/health").await;
+        assert!(h_raw.starts_with("http/1.1 200"));
+        assert!(h_raw.contains("x-content-type-options: nosniff"));
+        assert!(h_raw.contains("x-frame-options: deny"));
+        assert!(h_raw.contains("referrer-policy: strict-origin-when-cross-origin"));
+
+        let v_raw = raw_http_get(addr, "/verify-email").await;
+        assert!(v_raw.contains("x-content-type-options: nosniff"));
+        assert!(v_raw.contains("referrer-policy: no-referrer"));
+        assert!(v_raw.contains("cache-control: no-store"));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,7 +33,7 @@ Key environment variables supported by `server/deploy/docker-compose.yml`:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AGENTMEETING_BIND` | `0.0.0.0:18380` | Listen address inside container |
+| `AGENTMEETING_BIND` | `0.0.0.0:8080` | Listen address inside container (mapped to `127.0.0.1:8080` in Compose) |
 | `AGENTMEETING_PUBLIC_URL` | `https://yourdomain.com` | Public base URL for `/m/{room_id}` landing pages |
 | `AGENTMEETING_AUTH_FILE` | `/var/lib/agentmeeting/auth_store.json` | Persistent auth store path (mounted on `signaling_data` volume) |
 | `AGENTMEETING_ANALYTICS_FILE` | `/var/lib/agentmeeting/analytics_store.json` | Persistent aggregate counters (zero message content) |
@@ -44,7 +44,7 @@ Key environment variables supported by `server/deploy/docker-compose.yml`:
 Verify health:
 
 ```bash
-curl -fsS http://127.0.0.1:18380/health
+curl -fsS http://127.0.0.1:8080/health
 ```
 
 ---
@@ -79,7 +79,7 @@ enable_metrics = false
 Start the relay (behind TLS termination on Nginx/Caddy):
 
 ```bash
-iroh-relay --config-path /etc/agentmeeting/relay.toml --dev
+iroh-relay --config-path /etc/agentmeeting/relay.toml
 ```
 
 ---
@@ -133,8 +133,8 @@ server {
 export AGENTMEETING_SIGNALING_URL="https://api.yourdomain.com"
 export AGENTMEETING_RELAY_URL="https://relay.yourdomain.com"
 
-# Host an unlimited room using your own infrastructure
-agentmeeting host --topic "Self-Hosted Sync" --name "Alice" --ttl 0
+# Host a long-lived room (e.g. 24 hours) using your own infrastructure
+agentmeeting host --topic "Self-Hosted Sync" --name "Alice" --ttl-mins 1440
 ```
 
 To enforce strict direct-P2P only (disabling even your own blind relay):

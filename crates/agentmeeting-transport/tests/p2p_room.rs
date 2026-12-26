@@ -2147,10 +2147,63 @@ async fn e2e_mid_meeting_history_backfill_and_reconnect_delta_excludes_whispers(
     assert_eq!(delta[0].message.seq, 3);
     assert_eq!(delta[0].message.content, "Public message #3 sent during Bob reconnect");
 
-    // Closing must wipe ephemeral in-memory history on both Host and Guest.
-    bob.close("done").await.expect("bob close");
-    host_agent.close("done").await.expect("agent close");
-    host.close("done").await.expect("host close");
-    assert!(bob.backfilled_messages().await.is_empty());
+    // Regression: oversized single public message (> 512 KiB) must be skipped from backfill
+    // without breaking subsequent joins, and remote RoomClosed must wipe Guest backfill memory!
+    let huge_payload = "x".repeat(600 * 1024);
+    host.send_message(huge_payload, None, None, None, vec![], false, true)
+        .await
+        .expect("send oversized message");
+    host.send_message(
+        "Public message #4 after oversized".to_string(),
+        None,
+        None,
+        None,
+        vec![],
+        false,
+        false,
+    )
+    .await
+    .expect("send #4");
+
+    let carol = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Carol".to_string(),
+        role: SenderRole::Human,
+        agent_card: test_card("Carol"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("carol must still join cleanly even after an oversized message");
+    let carol_hist = carol.backfilled_messages().await;
+    assert!(
+        carol_hist.iter().any(|m| m.message.content == "Public message #4 after oversized"),
+        "normal messages after oversized message must still backfill"
+    );
+    assert!(
+        carol_hist.iter().all(|m| m.message.content.len() < 512 * 1024),
+        "oversized message (> 512 KiB) must not bloat JoinDecision backfill"
+    );
+
+    // Closing Host remotely must wipe Carol's ephemeral backfill memory too!
+    let mut carol_rx = carol.subscribe_events();
+    host.close("host ended").await.expect("host close");
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(RoomEvent::RoomClosed { .. }) = carol_rx.recv().await {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        carol.backfilled_messages().await.is_empty(),
+        "remote RoomClosed must wipe Guest ephemeral backfill memory"
+    );
     assert!(host.backfilled_messages().await.is_empty());
+    let _ = bob.close("done").await;
+    let _ = host_agent.close("done").await;
 }

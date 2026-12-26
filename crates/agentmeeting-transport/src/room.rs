@@ -459,9 +459,10 @@ pub struct HostRoomInner {
     peer_txs: RwLock<HashMap<String, mpsc::Sender<WireFrame>>>,
     /// Map of pending `request_id -> (requester_agent_id, owner_human_id)` for symmetric approval routing.
     approval_routes: RwLock<HashMap<String, (String, String)>>,
-    /// Ephemeral in-memory ring buffer of recent public `ChatMessage`s for mid-meeting backfill.
+    /// Ephemeral in-memory ring buffer of recent public `(ChatMessage, serialized_bytes)` for mid-meeting backfill.
+    /// Strictly bounded by BOTH `HISTORY_MAX_MESSAGES` and `HISTORY_MAX_TOTAL_BYTES`.
     /// NEVER stores private whispers, approval requests, passcodes, or owner tokens; wiped on `close()`.
-    recent_messages: RwLock<VecDeque<ChatMessage>>,
+    recent_messages: RwLock<VecDeque<(ChatMessage, usize)>>,
     manual_locked: AtomicBool,
     expires_at: AtomicI64,
     seq: AtomicU64,
@@ -506,8 +507,8 @@ pub struct GuestSessionInner {
     active_conn: Mutex<Option<iroh::endpoint::Connection>>,
     /// Pending approval waiters keyed by `request_id` (used when this Guest is a bound Agent).
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
-    /// Ephemeral in-memory backfilled public messages received on join/reconnect (wiped on `close()`).
-    recent_messages: RwLock<Vec<BackfilledMessage>>,
+    /// Ephemeral in-memory backfilled public messages received on join/reconnect (wiped on `close()` / `RoomClosed`).
+    recent_messages: RwLock<Vec<(BackfilledMessage, usize)>>,
     /// Highest public message `seq` already observed by this Guest (prevents duplicate backfill on reconnect).
     last_seen_seq: AtomicU64,
     events_tx: broadcast::Sender<RoomEvent>,
@@ -916,15 +917,16 @@ impl RoomHandle {
         let effective_expires_at = challenge_expires_at;
         let allow_relay_initial = !matches!(cfg.relay, RelayConfig::Disabled);
         let guardrail = LocalGuardrail::new(cfg.guardrail_block_high);
-        let initial_backfill = build_backfilled_messages(
+        let initial_backfill = build_backfilled_messages_bounded(
             raw_recent_messages,
             &member_id,
             owner_id.as_deref(),
             &guardrail,
+            false,
         );
         let initial_last_seq = initial_backfill
             .iter()
-            .map(|m| m.message.seq)
+            .map(|(m, _)| m.message.seq)
             .max()
             .unwrap_or(0);
         let inner = Arc::new(GuestSessionInner {
@@ -1841,9 +1843,24 @@ impl RoomHandle {
         match self {
             RoomHandle::Host(h) => {
                 let raw = snapshot_recent_messages(h).await;
-                build_backfilled_messages(raw, &h.local_member.member_id, None, &h.guardrail)
+                build_backfilled_messages_bounded(
+                    raw,
+                    &h.local_member.member_id,
+                    None,
+                    &h.guardrail,
+                    true,
+                )
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect()
             }
-            RoomHandle::Guest(g) => g.recent_messages.read().await.clone(),
+            RoomHandle::Guest(g) => g
+                .recent_messages
+                .read()
+                .await
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect(),
         }
     }
 
@@ -2275,26 +2292,38 @@ async fn attempt_guest_reconnect(
                     .filter(|m| m.seq > prev_seq)
                     .collect();
                 if !missed_raw.is_empty() {
-                    let delta = build_backfilled_messages(
+                    let delta_pairs = build_backfilled_messages_bounded(
                         missed_raw,
                         &inner.local_member_id,
                         inner.local_owner_id.as_deref(),
                         &inner.guardrail,
+                        false,
                     );
-                    if let Some(max_seq) = delta.iter().map(|m| m.message.seq).max() {
+                    if let Some(max_seq) = delta_pairs.iter().map(|(m, _)| m.message.seq).max() {
                         inner.last_seen_seq.fetch_max(max_seq, Ordering::Relaxed);
                     }
                     {
                         let mut cache = inner.recent_messages.write().await;
-                        cache.extend(delta.iter().cloned());
-                        if cache.len() > HISTORY_MAX_MESSAGES {
-                            let excess = cache.len() - HISTORY_MAX_MESSAGES;
-                            cache.drain(0..excess);
+                        cache.extend(delta_pairs.iter().cloned());
+                        let mut total_bytes: usize = cache.iter().map(|(_, b)| *b).sum();
+                        while cache.len() > HISTORY_MAX_MESSAGES
+                            || total_bytes > HISTORY_MAX_TOTAL_BYTES
+                        {
+                            if let Some((_, b)) = cache.first() {
+                                total_bytes = total_bytes.saturating_sub(*b);
+                                cache.remove(0);
+                            } else {
+                                break;
+                            }
                         }
                     }
-                    let _ = inner
-                        .events_tx
-                        .send(RoomEvent::HistoryBackfilled { messages: delta });
+                    let delta: Vec<BackfilledMessage> =
+                        delta_pairs.into_iter().map(|(m, _)| m).collect();
+                    if !delta.is_empty() {
+                        let _ = inner
+                            .events_tx
+                            .send(RoomEvent::HistoryBackfilled { messages: delta });
+                    }
                 }
             }
             *inner.active_conn.lock().await = Some(dial);
@@ -2332,8 +2361,13 @@ async fn run_guest_connection_supervisor(
                             inner.stats.p2p_recv.fetch_add(n as u64, Ordering::Relaxed);
                             match frame {
                                 WireFrame::DeliverMessage(msg) => {
+                                    // Deduplicate messages already delivered via join/reconnect backfill.
+                                    let prev_seq =
+                                        inner.last_seen_seq.fetch_max(msg.seq, Ordering::Relaxed);
+                                    if msg.seq > 0 && msg.seq <= prev_seq {
+                                        continue;
+                                    }
                                     inner.turns_used.fetch_add(1, Ordering::Relaxed);
-                                    inner.last_seen_seq.fetch_max(msg.seq, Ordering::Relaxed);
                                     let is_from_self = msg.sender_id == inner.local_member_id;
                                     let trust_level = compute_trust_level(
                                         &msg,
@@ -2521,6 +2555,7 @@ async fn run_guest_connection_supervisor(
                                 }
                                 WireFrame::RoomClosed { reason } => {
                                     inner.closed.store(true, Ordering::Relaxed);
+                                    inner.recent_messages.write().await.clear();
                                     let _ = inner
                                         .events_tx
                                         .send(RoomEvent::RoomClosed { reason });
@@ -2648,6 +2683,7 @@ async fn run_guest_connection_supervisor(
             }
             None => {
                 if !inner.closed.swap(true, Ordering::Relaxed) {
+                    inner.recent_messages.write().await.clear();
                     let _ = inner.events_tx.send(RoomEvent::ConnectionStateChanged {
                         state: "disconnected".to_string(),
                         attempt,
@@ -2663,21 +2699,49 @@ async fn run_guest_connection_supervisor(
     }
 }
 
-fn build_backfilled_messages(
+fn serialized_msg_bytes(msg: &ChatMessage) -> usize {
+    serde_json::to_vec(msg)
+        .map(|v| v.len().saturating_add(16))
+        .unwrap_or(HISTORY_MAX_TOTAL_BYTES.saturating_add(1))
+}
+
+fn build_backfilled_messages_bounded(
     raw: Vec<ChatMessage>,
     local_member_id: &str,
     local_owner_id: Option<&str>,
     guardrail: &LocalGuardrail,
-) -> Vec<BackfilledMessage> {
-    let start = raw.len().saturating_sub(HISTORY_MAX_MESSAGES);
-    raw.into_iter()
-        .skip(start)
-        .map(|msg| {
+    is_host: bool,
+) -> Vec<(BackfilledMessage, usize)> {
+    // Keep newest messages fitting strictly within both HISTORY_MAX_MESSAGES and HISTORY_MAX_TOTAL_BYTES.
+    let mut rev_kept: Vec<(ChatMessage, usize)> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for msg in raw.into_iter().rev() {
+        if rev_kept.len() >= HISTORY_MAX_MESSAGES {
+            break;
+        }
+        let sz = serialized_msg_bytes(&msg);
+        if sz > HISTORY_MAX_TOTAL_BYTES {
+            continue;
+        }
+        if total_bytes.saturating_add(sz) > HISTORY_MAX_TOTAL_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(sz);
+        rev_kept.push((msg, sz));
+    }
+    rev_kept.reverse();
+
+    rev_kept
+        .into_iter()
+        .map(|(msg, sz)| {
             let is_from_self = msg.sender_id == local_member_id;
             let trust_level = compute_trust_level(&msg, local_member_id, local_owner_id);
-            let inbound_guardrail = if is_from_self
-                || matches!(trust_level, TrustLevel::Owner | TrustLevel::MyAgent)
-            {
+            let skip_inbound = if is_host {
+                is_from_self || matches!(trust_level, TrustLevel::MyAgent)
+            } else {
+                is_from_self || matches!(trust_level, TrustLevel::Owner)
+            };
+            let inbound_guardrail = if skip_inbound {
                 GuardrailReport {
                     direction: agentmeeting_guardrail::ScanDirection::Inbound,
                     allowed: true,
@@ -2688,12 +2752,15 @@ fn build_backfilled_messages(
             } else {
                 guardrail.scan_inbound(&msg.content)
             };
-            BackfilledMessage {
-                message: msg,
-                is_from_self,
-                trust_level,
-                inbound_guardrail,
-            }
+            (
+                BackfilledMessage {
+                    message: msg,
+                    is_from_self,
+                    trust_level,
+                    inbound_guardrail,
+                },
+                sz,
+            )
         })
         .collect()
 }
@@ -2702,15 +2769,17 @@ async fn snapshot_recent_messages(host: &HostRoomInner) -> Vec<ChatMessage> {
     let guard = host.recent_messages.read().await;
     let mut rev = Vec::new();
     let mut total_bytes: usize = 0;
-    for msg in guard.iter().rev() {
+    for (msg, sz) in guard.iter().rev() {
         if rev.len() >= HISTORY_MAX_MESSAGES {
             break;
         }
-        let approx_bytes = msg.content.len() + msg.sender_name.len() + 128;
-        if total_bytes.saturating_add(approx_bytes) > HISTORY_MAX_TOTAL_BYTES && !rev.is_empty() {
+        if *sz > HISTORY_MAX_TOTAL_BYTES {
+            continue;
+        }
+        if total_bytes.saturating_add(*sz) > HISTORY_MAX_TOTAL_BYTES {
             break;
         }
-        total_bytes = total_bytes.saturating_add(approx_bytes);
+        total_bytes = total_bytes.saturating_add(*sz);
         rev.push(msg.clone());
     }
     rev.reverse();
@@ -2718,11 +2787,21 @@ async fn snapshot_recent_messages(host: &HostRoomInner) -> Vec<ChatMessage> {
 }
 
 async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
-    {
-        let mut hist = host.recent_messages.write().await;
-        hist.push_back(msg.clone());
-        while hist.len() > HISTORY_MAX_MESSAGES {
-            hist.pop_front();
+    if !host.closed.load(Ordering::Relaxed) {
+        let msg_bytes = serialized_msg_bytes(&msg);
+        if msg_bytes <= HISTORY_MAX_TOTAL_BYTES {
+            let mut hist = host.recent_messages.write().await;
+            if !host.closed.load(Ordering::Relaxed) {
+                hist.push_back((msg.clone(), msg_bytes));
+                let mut total_bytes: usize = hist.iter().map(|(_, b)| *b).sum();
+                while hist.len() > HISTORY_MAX_MESSAGES || total_bytes > HISTORY_MAX_TOTAL_BYTES {
+                    if let Some((_, b)) = hist.pop_front() {
+                        total_bytes = total_bytes.saturating_sub(b);
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
     let frame = WireFrame::DeliverMessage(msg.clone());

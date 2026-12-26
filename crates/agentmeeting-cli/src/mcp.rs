@@ -409,6 +409,43 @@ fn spawn_room_inbox(handle: RoomHandle) -> Arc<ManagedRoom> {
     tokio::spawn(async move {
         while let Ok(evt) = rx.recv().await {
             // Record all public messages (including own messages) so `reply_to_seq` can quote any earlier message.
+            if let RoomEvent::HistoryBackfilled { messages } = evt {
+                let mut pushed = false;
+                for bm in messages {
+                    {
+                        let mut h = history_bg.lock().await;
+                        if h.len() > 200 {
+                            if let Some(&oldest) = h.keys().min() {
+                                h.remove(&oldest);
+                            }
+                        }
+                        h.insert(
+                            bm.message.seq,
+                            QuotedMessage {
+                                seq: bm.message.seq,
+                                msg_id: bm.message.msg_id.clone(),
+                                sender_name: bm.message.sender_name.clone(),
+                                excerpt: truncate_excerpt(&bm.message.content, 120),
+                            },
+                        );
+                    }
+                    if bm.is_from_self {
+                        continue;
+                    }
+                    let expanded = RoomEvent::MessageReceived {
+                        message: bm.message,
+                        is_from_self: bm.is_from_self,
+                        trust_level: bm.trust_level,
+                        inbound_guardrail: bm.inbound_guardrail,
+                    };
+                    inbox_bg.lock().await.push_back(expanded);
+                    pushed = true;
+                }
+                if pushed {
+                    notify_bg.notify_waiters();
+                }
+                continue;
+            }
             if let RoomEvent::MessageReceived { message, .. } = &evt {
                 let mut h = history_bg.lock().await;
                 if h.len() > 200 {
@@ -425,24 +462,6 @@ fn spawn_room_inbox(handle: RoomHandle) -> Arc<ManagedRoom> {
                         excerpt: truncate_excerpt(&message.content, 120),
                     },
                 );
-            } else if let RoomEvent::HistoryBackfilled { messages } = &evt {
-                let mut h = history_bg.lock().await;
-                for bm in messages {
-                    if h.len() > 200 {
-                        if let Some(&oldest) = h.keys().min() {
-                            h.remove(&oldest);
-                        }
-                    }
-                    h.insert(
-                        bm.message.seq,
-                        QuotedMessage {
-                            seq: bm.message.seq,
-                            msg_id: bm.message.msg_id.clone(),
-                            sender_name: bm.message.sender_name.clone(),
-                            excerpt: truncate_excerpt(&bm.message.content, 120),
-                        },
-                    );
-                }
             }
             if matches!(
                 &evt,
@@ -832,9 +851,9 @@ async fn tool_meeting_join(state: Arc<McpState>, args: Value) -> Result<Value> {
                 "sender_name": bm.message.sender_name,
                 "sender_role": bm.message.sender_role,
                 "trust_level": bm.trust_level,
-                "content": bm.message.content,
+                "content": truncate_excerpt(&bm.message.content, 2000),
                 "timestamp": bm.message.timestamp,
-                "inbound_guardrail_flagged": !bm.inbound_guardrail.findings.is_empty(),
+                "inbound_guardrail": bm.inbound_guardrail,
             })
         })
         .collect();

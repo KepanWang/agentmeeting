@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -351,14 +352,35 @@ impl LocalGuardrail {
     /// Scan an outbound message locally BEFORE encryption.
     ///
     /// Uses single-pass span collection against the original `text` (never re-scanning
-    /// already-substituted markers), preventing both exponential marker-amplification DoS
-    /// and cross-rule marker corruption.
+    /// already-substituted markers) with incremental custom-range coalescing, preventing
+    /// exponential marker-amplification DoS, cross-rule marker corruption, and `rules × matches`
+    /// span-vector blowup on repetitive inputs.
     pub fn scan_outbound(&self, text: &str) -> GuardrailReport {
         struct RedactionSpan {
             start: usize,
             end: usize,
             priority: u8, // 0 = built-in (higher priority), 1 = custom
-            replacement: String,
+            replacement: Cow<'static, str>,
+        }
+
+        fn merge_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
+            if ranges.len() <= 1 {
+                return;
+            }
+            ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut write_idx = 0usize;
+            for read_idx in 1..ranges.len() {
+                let (s, e) = ranges[read_idx];
+                if s <= ranges[write_idx].1 {
+                    if e > ranges[write_idx].1 {
+                        ranges[write_idx].1 = e;
+                    }
+                } else {
+                    write_idx += 1;
+                    ranges[write_idx] = (s, e);
+                }
+            }
+            ranges.truncate(write_idx + 1);
         }
 
         let mut findings = Vec::new();
@@ -380,7 +402,7 @@ impl LocalGuardrail {
                         start: m.start(),
                         end: m.end(),
                         priority: 0,
-                        replacement: expanded,
+                        replacement: Cow::Owned(expanded),
                     });
                 }
             }
@@ -395,8 +417,10 @@ impl LocalGuardrail {
             }
         }
 
+        let mut custom_ranges: Vec<(usize, usize)> = Vec::new();
         for rule in &self.custom_rules {
             let mut first_match: Option<&str> = None;
+            let rule_start_idx = custom_ranges.len();
             for m in rule.pattern.find_iter(text) {
                 if m.is_empty() {
                     continue;
@@ -404,12 +428,17 @@ impl LocalGuardrail {
                 if first_match.is_none() {
                     first_match = Some(m.as_str());
                 }
-                spans.push(RedactionSpan {
-                    start: m.start(),
-                    end: m.end(),
-                    priority: 1,
-                    replacement: CUSTOM_REDACTION_MARKER.to_string(),
-                });
+                if custom_ranges.len() > rule_start_idx {
+                    if let Some(last) = custom_ranges.last_mut() {
+                        if m.start() <= last.1 {
+                            if m.end() > last.1 {
+                                last.1 = m.end();
+                            }
+                            continue;
+                        }
+                    }
+                }
+                custom_ranges.push((m.start(), m.end()));
             }
             if let Some(sample) = first_match {
                 findings.push(RiskFinding {
@@ -419,7 +448,21 @@ impl LocalGuardrail {
                     message: format!("命中自定义本地脱敏规则「{}」", rule.name),
                     preview: mask_preview(sample),
                 });
+                // Periodically coalesce across rules so `rules × matches` never accumulates.
+                if custom_ranges.len() > 256 {
+                    merge_ranges_in_place(&mut custom_ranges);
+                }
             }
+        }
+        merge_ranges_in_place(&mut custom_ranges);
+        spans.reserve(custom_ranges.len());
+        for (start, end) in custom_ranges {
+            spans.push(RedactionSpan {
+                start,
+                end,
+                priority: 1,
+                replacement: Cow::Borrowed(CUSTOM_REDACTION_MARKER),
+            });
         }
 
         let redacted = if spans.is_empty() {
@@ -853,6 +896,12 @@ mod tests {
         let amp_report = guard.scan_outbound("e");
         assert!(!amp_report.allowed);
         assert_eq!(amp_report.redacted_text, CUSTOM_REDACTION_MARKER);
+
+        // Large repetitive input with 40 rules matching "e" coalesces to a single marker cleanly.
+        let repetitive = "e".repeat(64 * 1024);
+        let rep_report = guard.scan_outbound(&repetitive);
+        assert!(!rep_report.allowed);
+        assert_eq!(rep_report.redacted_text, CUSTOM_REDACTION_MARKER);
 
         // Built-in API key marker must NEVER be corrupted by custom rules matching "API_KEY"/"REDACTED".
         let key_report = guard.scan_outbound("key sk-proj-abc1234567890XYZ987654321 and custom");

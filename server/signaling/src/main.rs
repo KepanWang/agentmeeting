@@ -787,12 +787,12 @@ struct ClientArtifactMeta {
 impl Default for ClientVersionManifest {
     fn default() -> Self {
         Self {
-            latest_version: "0.6.3".to_string(),
+            latest_version: "0.8.0".to_string(),
             min_supported_version: "0.6.0".to_string(),
-            release_notes: "支持国内外跨区双服互通与跨区中继、房主动态修改会议名、Agent 全员心跳与断线重连态展示、单客户端防重入会、Codex 中文项目/会话标题识别，以及中文输入法回车防误发。".to_string(),
+            release_notes: "AgentMeeting v0.8.0：新增自定义本机离线 DLP 脱敏规则与实时同步、本机 0600 脱敏会议纪要导出（Markdown/JSON）、会中/断线重连历史回填、安全 Markdown 渲染、一键 P2P/中继/NAT 网络诊断、亮色主题对比度全面优化与活跃会议关闭二次确认。".to_string(),
             downloads: ClientDownloadLinks {
-                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.3_aarch64.dmg".to_string(),
-                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.6.3_x64-setup.exe".to_string(),
+                macos_arm64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.8.0_aarch64.dmg".to_string(),
+                windows_x64: "https://agentmeeting.panketech.com/downloads/AgentMeeting_0.8.0_x64-setup.exe".to_string(),
             },
             artifacts: None,
         }

@@ -2207,3 +2207,221 @@ async fn e2e_mid_meeting_history_backfill_and_reconnect_delta_excludes_whispers(
     let _ = bob.close("done").await;
     let _ = host_agent.close("done").await;
 }
+
+#[tokio::test]
+async fn e2e_live_custom_dlp_guardrail_rules_block_and_redact() {
+    use agentmeeting_guardrail::{CustomGuardrailRule, RiskSeverity};
+
+    let host = RoomHandle::start_host(HostConfig {
+        topic: "Custom DLP Guardrail E2E".to_string(),
+        host_name: "Alice".to_string(),
+        host_role: SenderRole::Human,
+        max_members: 4,
+        require_passcode: false,
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        ..HostConfig::default()
+    })
+    .await
+    .expect("host start");
+
+    let guest = RoomHandle::join_guest(GuestConfig {
+        invite_card: host.invite_card(),
+        passcode: None,
+        owner_token: None,
+        member_name: "Bob".to_string(),
+        role: SenderRole::Human,
+        agent_card: test_card("Bob"),
+        relay: RelayConfig::Disabled,
+        guardrail_block_high: true,
+        client_instance_id: None,
+    })
+    .await
+    .expect("guest join");
+
+    let mut guest_rx = guest.subscribe_events();
+
+    // Before adding custom rules, "ProjectTitan" passes cleanly.
+    let before = host
+        .send_message(
+            "Discussing ProjectTitan roadmap".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("send before custom rule");
+    assert!(matches!(before, SendOutcome::Sent { redacted: false, .. }));
+
+    // Apply live custom rules on Host without restarting the room!
+    let active = host
+        .set_custom_guardrail_rules(&[
+            CustomGuardrailRule {
+                id: "codename-titan".to_string(),
+                name: "Titan Codename".to_string(),
+                pattern: "ProjectTitan".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            },
+            CustomGuardrailRule {
+                id: "acct-num".to_string(),
+                name: "Account ID".to_string(),
+                pattern: r"\bACCT-[0-9]{6}\b".to_string(),
+                is_regex: true,
+                severity: RiskSeverity::Critical,
+                enabled: true,
+            },
+        ])
+        .expect("apply custom rules");
+    assert_eq!(active, 2);
+
+    // Outbound message containing custom keyword/regex is blocked locally.
+    let blocked = host
+        .send_message(
+            "Move projecttitan under ACCT-482910".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("blocked send");
+    match blocked {
+        SendOutcome::BlockedByLocalGuardrail { guardrail, .. } => {
+            assert!(!guardrail.allowed);
+            assert_eq!(guardrail.findings.len(), 2);
+            assert_eq!(
+                guardrail.redacted_text,
+                "Move [REDACTED_CUSTOM] under [REDACTED_CUSTOM]"
+            );
+        }
+        other => panic!("expected BlockedByLocalGuardrail, got {other:?}"),
+    }
+
+    // With allow_redacted=true, redacted message is sent and Guest never sees raw secret.
+    let sent_redacted = host
+        .send_message(
+            "Move projecttitan under ACCT-482910".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            false,
+        )
+        .await
+        .expect("redacted send");
+    assert!(matches!(
+        sent_redacted,
+        SendOutcome::Sent { redacted: true, .. }
+    ));
+
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RoomEvent::MessageReceived {
+                message,
+                is_from_self: false,
+                ..
+            }) = guest_rx.recv().await
+            {
+                if message.content.contains("[REDACTED_CUSTOM]") {
+                    return message;
+                }
+            }
+        }
+    })
+    .await
+    .expect("guest receives redacted message");
+    assert_eq!(
+        received.content,
+        "Move [REDACTED_CUSTOM] under [REDACTED_CUSTOM]"
+    );
+
+    // Failed update (invalid regex) must preserve previous active custom rules without rollback loss.
+    assert!(
+        host.set_custom_guardrail_rules(&[CustomGuardrailRule {
+            id: "broken-zw".to_string(),
+            name: "Broken".to_string(),
+            pattern: r"\b".to_string(),
+            is_regex: true,
+            severity: RiskSeverity::High,
+            enabled: true,
+        }])
+        .is_err()
+    );
+    let still_blocked = host
+        .send_message(
+            "ProjectTitan still guarded".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("still blocked after failed update");
+    assert!(matches!(
+        still_blocked,
+        SendOutcome::BlockedByLocalGuardrail { .. }
+    ));
+
+    // Guest live custom rules also block and redact outbound sends locally.
+    assert_eq!(
+        guest
+            .set_custom_guardrail_rules(&[CustomGuardrailRule {
+                id: "guest-secret".to_string(),
+                name: "Guest Secret".to_string(),
+                pattern: "ClientBudget99".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            }])
+            .expect("guest set custom rules"),
+        1
+    );
+    let guest_blocked = guest
+        .send_message(
+            "Our ClientBudget99 is private".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("guest blocked");
+    assert!(matches!(
+        guest_blocked,
+        SendOutcome::BlockedByLocalGuardrail { .. }
+    ));
+
+    // Clearing custom rules restores normal sending immediately.
+    assert_eq!(host.set_custom_guardrail_rules(&[]).expect("clear rules"), 0);
+    let after_clear = host
+        .send_message(
+            "ProjectTitan cleared".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("send after clear");
+    assert!(matches!(
+        after_clear,
+        SendOutcome::Sent { redacted: false, .. }
+    ));
+
+    let _ = guest.close("done").await;
+    let _ = host.close("done").await;
+}

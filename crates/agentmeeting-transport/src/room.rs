@@ -1,5 +1,5 @@
 use crate::framing::{read_frame, write_frame};
-use agentmeeting_guardrail::{GuardrailReport, LocalGuardrail};
+use agentmeeting_guardrail::{CustomGuardrailRule, GuardrailReport, LocalGuardrail};
 use agentmeeting_protocol::{
     ALPN, AgentCardSummary, ApprovalDecision, ApprovalRequest, AttachmentMeta, ChatMessage,
     ConnectionState, InviteCard, LEGACY_ALPN, MemberEventKind, MemberInfo, PrivateWhisper,
@@ -445,7 +445,7 @@ pub struct HostRoomInner {
     peer_client_instances: RwLock<HashMap<String, String>>,
     conn_gen_seq: AtomicU64,
     local_member: MemberInfo,
-    guardrail: LocalGuardrail,
+    guardrail: std::sync::RwLock<LocalGuardrail>,
     signaling_url: Option<String>,
     /// Whether initial registration with `signaling_url` succeeded (avoids hammering /lock if offline).
     signaling_registered: AtomicBool,
@@ -493,7 +493,7 @@ pub struct GuestSessionInner {
     local_owner_id: Option<String>,
     local_member_name: std::sync::RwLock<String>,
     local_role: SenderRole,
-    guardrail: LocalGuardrail,
+    guardrail: std::sync::RwLock<LocalGuardrail>,
     members: RwLock<Vec<MemberInfo>>,
     room_locked: AtomicBool,
     expires_at: AtomicI64,
@@ -656,7 +656,7 @@ impl RoomHandle {
             peer_client_instances: RwLock::new(HashMap::new()),
             conn_gen_seq: AtomicU64::new(0),
             local_member: host_member.clone(),
-            guardrail: LocalGuardrail::new(cfg.guardrail_block_high),
+            guardrail: std::sync::RwLock::new(LocalGuardrail::new(cfg.guardrail_block_high)),
             signaling_url: cfg.signaling_url.clone(),
             signaling_registered: AtomicBool::new(signaling_registered),
             signaling_manage_token: RwLock::new(manage_token),
@@ -941,7 +941,7 @@ impl RoomHandle {
             local_owner_id: owner_id,
             local_member_name: std::sync::RwLock::new(cfg.member_name),
             local_role: cfg.role,
-            guardrail,
+            guardrail: std::sync::RwLock::new(guardrail),
             members: RwLock::new(members),
             room_locked: AtomicBool::new(room_locked),
             expires_at: AtomicI64::new(effective_expires_at),
@@ -1247,6 +1247,20 @@ impl RoomHandle {
         }
     }
 
+    /// Atomically replace the active local-offline custom DLP guardrail rules for this room.
+    /// Returns the number of enabled custom rules currently active.
+    pub fn set_custom_guardrail_rules(&self, rules: &[CustomGuardrailRule]) -> Result<usize> {
+        let lock = match self {
+            RoomHandle::Host(h) => &h.guardrail,
+            RoomHandle::Guest(g) => &g.guardrail,
+        };
+        let block_on_high = lock.read().unwrap_or_else(|e| e.into_inner()).block_on_high;
+        let next = LocalGuardrail::with_custom_rules(block_on_high, rules)?;
+        let active_count = next.custom_rule_count();
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(active_count)
+    }
+
     /// Send a public message with local-offline DLP scanning before encryption.
     pub async fn send_message(
         &self,
@@ -1258,12 +1272,18 @@ impl RoomHandle {
         allow_redacted: bool,
         bypass_guardrail: bool,
     ) -> Result<SendOutcome> {
-        let guardrail = match self {
-            RoomHandle::Host(h) => &h.guardrail,
-            RoomHandle::Guest(g) => &g.guardrail,
+        let report = match self {
+            RoomHandle::Host(h) => h
+                .guardrail
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_outbound(&content),
+            RoomHandle::Guest(g) => g
+                .guardrail
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_outbound(&content),
         };
-
-        let report = guardrail.scan_outbound(&content);
         let (final_content, was_redacted) = if !report.allowed && !bypass_guardrail {
             if allow_redacted {
                 (report.redacted_text.clone(), true)
@@ -1391,11 +1411,18 @@ impl RoomHandle {
         allow_redacted: bool,
         bypass_guardrail: bool,
     ) -> Result<WhisperOutcome> {
-        let guardrail = match self {
-            RoomHandle::Host(h) => &h.guardrail,
-            RoomHandle::Guest(g) => &g.guardrail,
+        let report = match self {
+            RoomHandle::Host(h) => h
+                .guardrail
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_outbound(&content),
+            RoomHandle::Guest(g) => g
+                .guardrail
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .scan_outbound(&content),
         };
-        let report = guardrail.scan_outbound(&content);
         let (final_content, was_redacted) = if !report.allowed && !bypass_guardrail {
             if allow_redacted {
                 (report.redacted_text.clone(), true)
@@ -1843,11 +1870,12 @@ impl RoomHandle {
         match self {
             RoomHandle::Host(h) => {
                 let raw = snapshot_recent_messages(h).await;
+                let guard = h.guardrail.read().unwrap_or_else(|e| e.into_inner());
                 build_backfilled_messages_bounded(
                     raw,
                     &h.local_member.member_id,
                     None,
-                    &h.guardrail,
+                    &guard,
                     true,
                 )
                 .into_iter()
@@ -2296,13 +2324,16 @@ async fn attempt_guest_reconnect(
                     .filter(|m| m.seq > prev_seq)
                     .collect();
                 if !missed_raw.is_empty() {
-                    let delta_pairs = build_backfilled_messages_bounded(
-                        missed_raw,
-                        &inner.local_member_id,
-                        inner.local_owner_id.as_deref(),
-                        &inner.guardrail,
-                        false,
-                    );
+                    let delta_pairs = {
+                        let guard = inner.guardrail.read().unwrap_or_else(|e| e.into_inner());
+                        build_backfilled_messages_bounded(
+                            missed_raw,
+                            &inner.local_member_id,
+                            inner.local_owner_id.as_deref(),
+                            &guard,
+                            false,
+                        )
+                    };
                     if let Some(max_seq) = delta_pairs.iter().map(|(m, _)| m.message.seq).max() {
                         inner.last_seen_seq.fetch_max(max_seq, Ordering::Relaxed);
                     }
@@ -2399,7 +2430,11 @@ async fn run_guest_connection_supervisor(
                                             processed_locally: true,
                                         }
                                     } else {
-                                        inner.guardrail.scan_inbound(&msg.content)
+                                        inner
+                                            .guardrail
+                                            .read()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .scan_inbound(&msg.content)
                                     };
                                     let _ = inner.events_tx.send(RoomEvent::MessageReceived {
                                         message: msg,
@@ -2836,7 +2871,10 @@ async fn broadcast_from_host(host: &Arc<HostRoomInner>, msg: ChatMessage) {
             processed_locally: true,
         }
     } else {
-        host.guardrail.scan_inbound(&msg.content)
+        host.guardrail
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_inbound(&msg.content)
     };
     let _ = host.events_tx.send(RoomEvent::MessageReceived {
         message: msg,

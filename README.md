@@ -59,8 +59,8 @@ agentmeeting discover
 ### 3. Host or Join an Encrypted Meeting
 
 ```bash
-# Host an unlimited encrypted meeting (pass --no-relay to enforce strict direct P2P only)
-agentmeeting host --topic "API Design Review" --name "Alice" --ttl 0
+# Host a 24-hour encrypted meeting (pass --no-relay to enforce strict direct P2P only)
+agentmeeting host --topic "API Design Review" --name "Alice" --ttl-mins 1440
 
 # Join an existing room with a short room code or full invite card
 agentmeeting join "ac-8492-x7k9" --passcode "123456" --name "Bob"

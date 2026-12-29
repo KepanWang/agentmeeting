@@ -2343,6 +2343,66 @@ async fn e2e_live_custom_dlp_guardrail_rules_block_and_redact() {
         "Move [REDACTED_CUSTOM] under [REDACTED_CUSTOM]"
     );
 
+    // Failed update (invalid regex) must preserve previous active custom rules without rollback loss.
+    assert!(
+        host.set_custom_guardrail_rules(&[CustomGuardrailRule {
+            id: "broken-zw".to_string(),
+            name: "Broken".to_string(),
+            pattern: r"\b".to_string(),
+            is_regex: true,
+            severity: RiskSeverity::High,
+            enabled: true,
+        }])
+        .is_err()
+    );
+    let still_blocked = host
+        .send_message(
+            "ProjectTitan still guarded".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("still blocked after failed update");
+    assert!(matches!(
+        still_blocked,
+        SendOutcome::BlockedByLocalGuardrail { .. }
+    ));
+
+    // Guest live custom rules also block and redact outbound sends locally.
+    assert_eq!(
+        guest
+            .set_custom_guardrail_rules(&[CustomGuardrailRule {
+                id: "guest-secret".to_string(),
+                name: "Guest Secret".to_string(),
+                pattern: "ClientBudget99".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            }])
+            .expect("guest set custom rules"),
+        1
+    );
+    let guest_blocked = guest
+        .send_message(
+            "Our ClientBudget99 is private".to_string(),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+        )
+        .await
+        .expect("guest blocked");
+    assert!(matches!(
+        guest_blocked,
+        SendOutcome::BlockedByLocalGuardrail { .. }
+    ));
+
     // Clearing custom rules restores normal sending immediately.
     assert_eq!(host.set_custom_guardrail_rules(&[]).expect("clear rules"), 0);
     let after_clear = host

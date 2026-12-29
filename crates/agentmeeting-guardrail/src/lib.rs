@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -51,6 +51,21 @@ pub fn validate_custom_rule(rule: &CustomGuardrailRule) -> Result<()> {
     Ok(())
 }
 
+/// Probe strings covering word/non-word, case, ASCII/CJK, and line-boundary transitions so
+/// zero-width regexes like `\b`, `\b\d*`, `[\w]*\b`, or `\b|secret` cannot bypass validation.
+const ZERO_WIDTH_PROBES: &[&str] = &["", "a", "A", "0", "_", "a ", " a", "a a", "a-b", "中", "a中", "\n"];
+
+fn is_forbidden_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn compile_custom_rule(rule: &CustomGuardrailRule) -> Result<CompiledCustomRule> {
     let id = rule.id.trim();
     if id.is_empty() || id.len() > MAX_CUSTOM_RULE_ID_BYTES {
@@ -67,8 +82,11 @@ fn compile_custom_rule(rule: &CustomGuardrailRule) -> Result<CompiledCustomRule>
     if name.is_empty() || name.chars().count() > MAX_CUSTOM_RULE_NAME_CHARS {
         bail!("自定义规则名称不能为空且不能超过 {MAX_CUSTOM_RULE_NAME_CHARS} 个字符");
     }
-    if name.chars().any(|c| c.is_control()) {
-        bail!("自定义规则名称不能包含控制字符");
+    if name
+        .chars()
+        .any(|c| c.is_control() || is_forbidden_format_char(c))
+    {
+        bail!("自定义规则名称不能包含控制字符或隐藏格式字符");
     }
 
     if rule.pattern.trim().is_empty() {
@@ -97,8 +115,16 @@ fn compile_custom_rule(rule: &CustomGuardrailRule) -> Result<CompiledCustomRule>
             .with_context(|| format!("自定义关键词规则「{name}」编译失败"))?
     };
 
-    if compiled.is_match("") {
-        bail!("自定义规则「{name}」不能匹配空字符串");
+    for probe in ZERO_WIDTH_PROBES {
+        for pos in probe
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(probe.len()))
+        {
+            if compiled.find_at(probe, pos).is_some_and(|m| m.is_empty()) {
+                bail!("自定义规则「{name}」不能匹配空字符串或零宽度边界");
+            }
+        }
     }
 
     Ok(CompiledCustomRule {
@@ -323,38 +349,118 @@ impl LocalGuardrail {
     }
 
     /// Scan an outbound message locally BEFORE encryption.
+    ///
+    /// Uses single-pass span collection against the original `text` (never re-scanning
+    /// already-substituted markers), preventing both exponential marker-amplification DoS
+    /// and cross-rule marker corruption.
     pub fn scan_outbound(&self, text: &str) -> GuardrailReport {
+        struct RedactionSpan {
+            start: usize,
+            end: usize,
+            priority: u8, // 0 = built-in (higher priority), 1 = custom
+            replacement: String,
+        }
+
         let mut findings = Vec::new();
-        let mut redacted = text.to_string();
+        let mut spans: Vec<RedactionSpan> = Vec::new();
 
         for rule in OUTBOUND_RULES.iter() {
-            if let Some(m) = rule.pattern.find(text) {
+            let mut first_match: Option<&str> = None;
+            for caps in rule.pattern.captures_iter(text) {
+                if let Some(m) = caps.get(0) {
+                    if m.is_empty() {
+                        continue;
+                    }
+                    if first_match.is_none() {
+                        first_match = Some(m.as_str());
+                    }
+                    let mut expanded = String::new();
+                    caps.expand(rule.replacement, &mut expanded);
+                    spans.push(RedactionSpan {
+                        start: m.start(),
+                        end: m.end(),
+                        priority: 0,
+                        replacement: expanded,
+                    });
+                }
+            }
+            if let Some(sample) = first_match {
                 findings.push(RiskFinding {
                     rule_id: rule.id.to_string(),
                     category: rule.category.to_string(),
                     severity: rule.severity,
                     message: rule.description.to_string(),
-                    preview: mask_preview(m.as_str()),
+                    preview: mask_preview(sample),
                 });
-                redacted = rule.pattern.replace_all(&redacted, rule.replacement).into_owned();
             }
         }
 
         for rule in &self.custom_rules {
-            if let Some(m) = rule.pattern.find(text) {
+            let mut first_match: Option<&str> = None;
+            for m in rule.pattern.find_iter(text) {
+                if m.is_empty() {
+                    continue;
+                }
+                if first_match.is_none() {
+                    first_match = Some(m.as_str());
+                }
+                spans.push(RedactionSpan {
+                    start: m.start(),
+                    end: m.end(),
+                    priority: 1,
+                    replacement: CUSTOM_REDACTION_MARKER.to_string(),
+                });
+            }
+            if let Some(sample) = first_match {
                 findings.push(RiskFinding {
                     rule_id: format!("custom.{}", rule.id),
                     category: "custom_dlp".to_string(),
                     severity: rule.severity,
                     message: format!("命中自定义本地脱敏规则「{}」", rule.name),
-                    preview: mask_preview(m.as_str()),
+                    preview: mask_preview(sample),
                 });
-                redacted = rule
-                    .pattern
-                    .replace_all(&redacted, NoExpand(CUSTOM_REDACTION_MARKER))
-                    .into_owned();
             }
         }
+
+        let redacted = if spans.is_empty() {
+            text.to_string()
+        } else {
+            // Sort by start offset ascending, built-in before custom at equal start, longest end first.
+            spans.sort_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| a.priority.cmp(&b.priority))
+                    .then_with(|| b.end.cmp(&a.end))
+            });
+
+            let mut out = String::with_capacity(text.len());
+            let mut cursor: usize = 0;
+            let mut last_was_custom = false;
+            for span in spans {
+                if span.end <= cursor {
+                    continue;
+                }
+                if span.start > cursor {
+                    out.push_str(&text[cursor..span.start]);
+                    out.push_str(&span.replacement);
+                    cursor = span.end;
+                    last_was_custom = span.priority == 1;
+                } else if span.priority == 1 && last_was_custom {
+                    // Merge overlapping/adjacent custom spans into a single `[REDACTED_CUSTOM]`.
+                    cursor = span.end;
+                } else {
+                    // Partial overlap extending past an earlier built-in/custom span:
+                    // cover the uncovered tail without re-scanning already-emitted markers.
+                    out.push_str(&span.replacement);
+                    cursor = span.end;
+                    last_was_custom = span.priority == 1;
+                }
+            }
+            if cursor < text.len() {
+                out.push_str(&text[cursor..]);
+            }
+            out
+        };
 
         let blocked = self.block_on_high
             && findings
@@ -446,12 +552,13 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 }
 
 fn mask_preview(raw: &str) -> String {
-    let chars: Vec<char> = raw.trim().chars().collect();
-    if chars.len() <= 8 {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= 8 {
         "***".to_string()
     } else {
-        let head: String = chars[..4].iter().collect();
-        let tail: String = chars[chars.len() - 3..].iter().collect();
+        let head: String = trimmed.chars().take(4).collect();
+        let tail: String = trimmed.chars().skip(count - 3).collect();
         format!("{head}***{tail}")
     }
 }
@@ -670,5 +777,130 @@ mod tests {
             })
             .collect();
         assert!(LocalGuardrail::with_custom_rules(true, &too_many).is_err());
+
+        // Word-boundary zero-width regexes rejected
+        for bad_zw in [r"\b", r"\b\d*", r"\b[a-z]*", r"(?-u)\b", r"\b|secret", r"[\w]*\b"] {
+            assert!(
+                validate_custom_rule(&CustomGuardrailRule {
+                    id: "zw-rule".to_string(),
+                    name: "Zero Width Boundary".to_string(),
+                    pattern: bad_zw.to_string(),
+                    is_regex: true,
+                    severity: RiskSeverity::High,
+                    enabled: true,
+                })
+                .is_err(),
+                "zero-width pattern `{bad_zw}` must be rejected"
+            );
+        }
+
+        // BiDi format characters in rule name rejected
+        assert!(
+            validate_custom_rule(&CustomGuardrailRule {
+                id: "bidi-name".to_string(),
+                name: "Safe\u{202E}Spoof".to_string(),
+                pattern: "secret".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn single_pass_redaction_prevents_exponential_amplification_and_marker_corruption() {
+        // 40 distinct custom rules all matching "e" (which appears twice in "[REDACTED_CUSTOM]").
+        // Naive chained replace_all would expand 1 byte -> 2^39 copies (OOM)!
+        let mut rules: Vec<CustomGuardrailRule> = (0..40)
+            .map(|i| CustomGuardrailRule {
+                id: format!("amp-{i}"),
+                name: format!("Amp {i}"),
+                pattern: "e".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .collect();
+        // Also add benign rules whose patterns appear inside built-in/custom redaction markers.
+        rules.push(CustomGuardrailRule {
+            id: "word-redacted".to_string(),
+            name: "Redacted Word".to_string(),
+            pattern: "REDACTED".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::High,
+            enabled: true,
+        });
+        rules.push(CustomGuardrailRule {
+            id: "word-custom".to_string(),
+            name: "Custom Word".to_string(),
+            pattern: "CUSTOM".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::High,
+            enabled: true,
+        });
+        rules.push(CustomGuardrailRule {
+            id: "word-apikey".to_string(),
+            name: "Api Key Label".to_string(),
+            pattern: "API_KEY".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::High,
+            enabled: true,
+        });
+
+        let guard = LocalGuardrail::with_custom_rules(true, &rules).unwrap();
+
+        let amp_report = guard.scan_outbound("e");
+        assert!(!amp_report.allowed);
+        assert_eq!(amp_report.redacted_text, CUSTOM_REDACTION_MARKER);
+
+        // Built-in API key marker must NEVER be corrupted by custom rules matching "API_KEY"/"REDACTED".
+        let key_report = guard.scan_outbound("key sk-proj-abc1234567890XYZ987654321 and custom");
+        assert!(!key_report.allowed);
+        assert!(
+            key_report.redacted_text.contains("[REDACTED_API_KEY]"),
+            "built-in marker was corrupted: {}",
+            key_report.redacted_text
+        );
+        assert!(
+            !key_report.redacted_text.contains("[REDACTED_["),
+            "nested marker corruption detected: {}",
+            key_report.redacted_text
+        );
+        assert!(key_report.redacted_text.ends_with(" and [REDACTED_CUSTOM]"));
+    }
+
+    #[test]
+    fn custom_rule_serde_defaults_and_overlapping_spans() {
+        let parsed: CustomGuardrailRule = serde_json::from_str(
+            r#"{"id":"def-1","name":"Default Test","pattern":"foo","severity":"high"}"#,
+        )
+        .unwrap();
+        assert!(!parsed.is_regex);
+        assert!(parsed.enabled);
+
+        let rules = vec![
+            CustomGuardrailRule {
+                id: "ov-1".to_string(),
+                name: "Overlap 1".to_string(),
+                pattern: "foobar".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            },
+            CustomGuardrailRule {
+                id: "ov-2".to_string(),
+                name: "Overlap 2".to_string(),
+                pattern: "barbaz".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            },
+        ];
+        let guard = LocalGuardrail::with_custom_rules(false, &rules).unwrap();
+        let report = guard.scan_outbound("prefix foobarbaz suffix");
+        assert!(report.allowed, "block_on_high=false must allow");
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.redacted_text, "prefix [REDACTED_CUSTOM] suffix");
     }
 }

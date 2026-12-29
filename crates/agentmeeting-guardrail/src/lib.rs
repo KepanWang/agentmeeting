@@ -1,9 +1,113 @@
 use anyhow::{Context, Result, bail};
-use regex::Regex;
+use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+/// Maximum number of user-defined custom DLP rules allowed per guardrail engine.
+pub const MAX_CUSTOM_RULES: usize = 64;
+/// Maximum byte length of a custom rule ID.
+pub const MAX_CUSTOM_RULE_ID_BYTES: usize = 64;
+/// Maximum Unicode character length of a custom rule display name.
+pub const MAX_CUSTOM_RULE_NAME_CHARS: usize = 64;
+/// Maximum byte length of a custom rule keyword or regex pattern.
+pub const MAX_CUSTOM_PATTERN_BYTES: usize = 256;
+/// Compiled regex size & DFA cache cap (64 KiB) to prevent memory/CPU DoS from complex patterns.
+pub const MAX_CUSTOM_REGEX_SIZE: usize = 64 * 1024;
+/// Fixed wire-safe replacement marker for custom DLP rules (never leaks rule name over the wire).
+pub const CUSTOM_REDACTION_MARKER: &str = "[REDACTED_CUSTOM]";
+
+fn default_true() -> bool {
+    true
+}
+
+/// User-defined local-offline outbound DLP rule (never leaves this machine).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomGuardrailRule {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub is_regex: bool,
+    pub severity: RiskSeverity,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledCustomRule {
+    id: String,
+    name: String,
+    severity: RiskSeverity,
+    pattern: Regex,
+}
+
+/// Validate a single custom local DLP rule (syntax, length limits, regex size limit,
+/// and non-empty-match safety).
+pub fn validate_custom_rule(rule: &CustomGuardrailRule) -> Result<()> {
+    let _ = compile_custom_rule(rule)?;
+    Ok(())
+}
+
+fn compile_custom_rule(rule: &CustomGuardrailRule) -> Result<CompiledCustomRule> {
+    let id = rule.id.trim();
+    if id.is_empty() || id.len() > MAX_CUSTOM_RULE_ID_BYTES {
+        bail!("自定义规则 ID 不能为空且不能超过 {MAX_CUSTOM_RULE_ID_BYTES} 字节");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("自定义规则 ID 仅支持 ASCII 字母、数字、连字符和下划线");
+    }
+
+    let name = rule.name.trim();
+    if name.is_empty() || name.chars().count() > MAX_CUSTOM_RULE_NAME_CHARS {
+        bail!("自定义规则名称不能为空且不能超过 {MAX_CUSTOM_RULE_NAME_CHARS} 个字符");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        bail!("自定义规则名称不能包含控制字符");
+    }
+
+    if rule.pattern.trim().is_empty() {
+        bail!("自定义规则匹配表达式不能为空");
+    }
+    if rule.pattern.len() > MAX_CUSTOM_PATTERN_BYTES {
+        bail!("自定义规则匹配表达式不能超过 {MAX_CUSTOM_PATTERN_BYTES} 字节");
+    }
+    if rule.pattern.chars().any(|c| c.is_control()) {
+        bail!("自定义规则匹配表达式不能包含控制字符");
+    }
+
+    let compiled = if rule.is_regex {
+        RegexBuilder::new(&rule.pattern)
+            .size_limit(MAX_CUSTOM_REGEX_SIZE)
+            .dfa_size_limit(MAX_CUSTOM_REGEX_SIZE)
+            .build()
+            .with_context(|| format!("自定义正则规则「{name}」语法无效或超出安全复杂度上限"))?
+    } else {
+        let escaped = regex::escape(&rule.pattern);
+        RegexBuilder::new(&escaped)
+            .case_insensitive(true)
+            .size_limit(MAX_CUSTOM_REGEX_SIZE)
+            .dfa_size_limit(MAX_CUSTOM_REGEX_SIZE)
+            .build()
+            .with_context(|| format!("自定义关键词规则「{name}」编译失败"))?
+    };
+
+    if compiled.is_match("") {
+        bail!("自定义规则「{name}」不能匹配空字符串");
+    }
+
+    Ok(CompiledCustomRule {
+        id: id.to_string(),
+        name: name.to_string(),
+        severity: rule.severity,
+        pattern: compiled,
+    })
+}
 
 /// Severity level of a locally detected risk.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,19 +269,57 @@ static INBOUND_INJECTION_RULES: LazyLock<Vec<InjectionRule>> = LazyLock::new(|| 
 #[derive(Debug, Clone)]
 pub struct LocalGuardrail {
     pub block_on_high: bool,
+    custom_rules: Vec<CompiledCustomRule>,
 }
 
 impl Default for LocalGuardrail {
     fn default() -> Self {
         Self {
             block_on_high: true,
+            custom_rules: Vec::new(),
         }
     }
 }
 
 impl LocalGuardrail {
     pub fn new(block_on_high: bool) -> Self {
-        Self { block_on_high }
+        Self {
+            block_on_high,
+            custom_rules: Vec::new(),
+        }
+    }
+
+    /// Build a local offline guardrail engine with additional user-defined custom DLP rules.
+    /// Validates every supplied rule (including disabled ones) so malformed rules are rejected
+    /// eagerly before persistence or activation.
+    pub fn with_custom_rules(
+        block_on_high: bool,
+        rules: &[CustomGuardrailRule],
+    ) -> Result<Self> {
+        if rules.len() > MAX_CUSTOM_RULES {
+            bail!("自定义本地护栏规则数量不能超过 {MAX_CUSTOM_RULES} 条");
+        }
+        let mut seen_ids = HashSet::with_capacity(rules.len());
+        let mut compiled_rules = Vec::new();
+        for rule in rules {
+            let compiled = compile_custom_rule(rule)?;
+            let id_key = compiled.id.to_ascii_lowercase();
+            if !seen_ids.insert(id_key) {
+                bail!("自定义规则 ID 重复: {}", compiled.id);
+            }
+            if rule.enabled {
+                compiled_rules.push(compiled);
+            }
+        }
+        Ok(Self {
+            block_on_high,
+            custom_rules: compiled_rules,
+        })
+    }
+
+    /// Returns the number of currently active (enabled) custom DLP rules.
+    pub fn custom_rule_count(&self) -> usize {
+        self.custom_rules.len()
     }
 
     /// Scan an outbound message locally BEFORE encryption.
@@ -195,6 +337,22 @@ impl LocalGuardrail {
                     preview: mask_preview(m.as_str()),
                 });
                 redacted = rule.pattern.replace_all(&redacted, rule.replacement).into_owned();
+            }
+        }
+
+        for rule in &self.custom_rules {
+            if let Some(m) = rule.pattern.find(text) {
+                findings.push(RiskFinding {
+                    rule_id: format!("custom.{}", rule.id),
+                    category: "custom_dlp".to_string(),
+                    severity: rule.severity,
+                    message: format!("命中自定义本地脱敏规则「{}」", rule.name),
+                    preview: mask_preview(m.as_str()),
+                });
+                redacted = rule
+                    .pattern
+                    .replace_all(&redacted, NoExpand(CUSTOM_REDACTION_MARKER))
+                    .into_owned();
             }
         }
 
@@ -349,5 +507,168 @@ mod tests {
         let abs = resolve_sandbox_path(&tmp, "/etc/passwd");
         assert!(abs.is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn custom_keyword_rule_blocks_and_redacts_case_insensitively() {
+        let rules = vec![CustomGuardrailRule {
+            id: "proj-apollo".to_string(),
+            name: "Project Apollo Codename".to_string(),
+            pattern: "ProjectApollo".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::High,
+            enabled: true,
+        }];
+        let guard = LocalGuardrail::with_custom_rules(true, &rules).unwrap();
+        assert_eq!(guard.custom_rule_count(), 1);
+        let report = guard.scan_outbound("We ship projectapollo on Friday.");
+        assert!(!report.allowed);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule_id, "custom.proj-apollo");
+        assert_eq!(report.findings[0].category, "custom_dlp");
+        assert!(report.redacted_text.contains(CUSTOM_REDACTION_MARKER));
+        assert!(!report.redacted_text.to_lowercase().contains("projectapollo"));
+        // Wire replacement never leaks the custom rule's display name.
+        assert!(!report.redacted_text.contains("Project Apollo Codename"));
+    }
+
+    #[test]
+    fn custom_regex_rule_supports_groups_without_dollar_expansion() {
+        let rules = vec![CustomGuardrailRule {
+            id: "internal-ticket".to_string(),
+            name: "$1 $0 Internal Ticket".to_string(),
+            pattern: r"\b(INT-[0-9]{4,6})\b".to_string(),
+            is_regex: true,
+            severity: RiskSeverity::Critical,
+            enabled: true,
+        }];
+        let guard = LocalGuardrail::with_custom_rules(true, &rules).unwrap();
+        let report = guard.scan_outbound("Ref INT-98421 and INT-1234 for billing.");
+        assert!(!report.allowed);
+        assert_eq!(
+            report.redacted_text,
+            "Ref [REDACTED_CUSTOM] and [REDACTED_CUSTOM] for billing."
+        );
+    }
+
+    #[test]
+    fn custom_medium_rule_warns_and_prepares_redaction_without_blocking() {
+        let rules = vec![CustomGuardrailRule {
+            id: "internal-domain".to_string(),
+            name: "Internal Domain".to_string(),
+            pattern: "corp.internal".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::Medium,
+            enabled: true,
+        }];
+        let guard = LocalGuardrail::with_custom_rules(true, &rules).unwrap();
+        let report = guard.scan_outbound("Staging is at api.corp.internal.");
+        assert!(report.allowed);
+        assert_eq!(report.findings.len(), 1);
+        assert!(report.redacted_text.contains(CUSTOM_REDACTION_MARKER));
+    }
+
+    #[test]
+    fn disabled_custom_rule_is_validated_but_not_applied() {
+        let rules = vec![CustomGuardrailRule {
+            id: "disabled-1".to_string(),
+            name: "Disabled Secret".to_string(),
+            pattern: "TOPSECRET".to_string(),
+            is_regex: false,
+            severity: RiskSeverity::Critical,
+            enabled: false,
+        }];
+        let guard = LocalGuardrail::with_custom_rules(true, &rules).unwrap();
+        assert_eq!(guard.custom_rule_count(), 0);
+        let report = guard.scan_outbound("TOPSECRET payload");
+        assert!(report.allowed);
+        assert!(report.findings.is_empty());
+
+        // Invalid regex still rejected even when disabled.
+        let bad_disabled = vec![CustomGuardrailRule {
+            id: "bad-disabled".to_string(),
+            name: "Broken".to_string(),
+            pattern: "(unclosed".to_string(),
+            is_regex: true,
+            severity: RiskSeverity::High,
+            enabled: false,
+        }];
+        assert!(LocalGuardrail::with_custom_rules(true, &bad_disabled).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_match_oversized_duplicate_and_excess_custom_rules() {
+        // Empty-matching regex rejected
+        assert!(
+            validate_custom_rule(&CustomGuardrailRule {
+                id: "empty-match".to_string(),
+                name: "Zero Width".to_string(),
+                pattern: "a*".to_string(),
+                is_regex: true,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .is_err()
+        );
+
+        // Oversized pattern rejected
+        assert!(
+            validate_custom_rule(&CustomGuardrailRule {
+                id: "too-long".to_string(),
+                name: "Too Long".to_string(),
+                pattern: "x".repeat(MAX_CUSTOM_PATTERN_BYTES + 1),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .is_err()
+        );
+
+        // Regex exceeding compiled size limit rejected
+        assert!(
+            validate_custom_rule(&CustomGuardrailRule {
+                id: "huge-dfa".to_string(),
+                name: "Huge Regex".to_string(),
+                pattern: "[a-z]{5000}".to_string(),
+                is_regex: true,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .is_err()
+        );
+
+        // Duplicate IDs (case-insensitive) rejected
+        let dup = vec![
+            CustomGuardrailRule {
+                id: "RuleA".to_string(),
+                name: "One".to_string(),
+                pattern: "alpha".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            },
+            CustomGuardrailRule {
+                id: "rulea".to_string(),
+                name: "Two".to_string(),
+                pattern: "beta".to_string(),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            },
+        ];
+        assert!(LocalGuardrail::with_custom_rules(true, &dup).is_err());
+
+        // Exceeding MAX_CUSTOM_RULES rejected
+        let too_many: Vec<CustomGuardrailRule> = (0..=MAX_CUSTOM_RULES)
+            .map(|i| CustomGuardrailRule {
+                id: format!("r-{i}"),
+                name: format!("Rule {i}"),
+                pattern: format!("secret_{i}"),
+                is_regex: false,
+                severity: RiskSeverity::High,
+                enabled: true,
+            })
+            .collect();
+        assert!(LocalGuardrail::with_custom_rules(true, &too_many).is_err());
     }
 }

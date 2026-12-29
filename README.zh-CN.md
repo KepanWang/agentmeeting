@@ -59,8 +59,8 @@ agentmeeting discover
 ### 3. 发起 / 加入端到端加密会议
 
 ```bash
-# 发起一场不限时的加密会议（若要禁止中继、仅走纯 P2P 直连，附加 --no-relay）
-agentmeeting host --topic "接口联调评审" --name "Alice" --ttl 0
+# 发起一场 24 小时加密会议（若要禁止中继、仅走纯 P2P 直连，附加 --no-relay）
+agentmeeting host --topic "接口联调评审" --name "Alice" --ttl-mins 1440
 
 # 加入已有会议（支持短会议号或完整邀请卡片）
 agentmeeting join "ac-8492-x7k9" --passcode "123456" --name "Bob"

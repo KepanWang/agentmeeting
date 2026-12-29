@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Custom Local DLP Guardrail Rules**: Added `CustomGuardrailRule`, `validate_custom_rule`, `LocalGuardrail::with_custom_rules` (supporting case-insensitive keywords and size-limited non-empty-matching regexes with `NoExpand` redaction, capped at 64 rules), and live `RoomHandle::set_custom_guardrail_rules` updates without restarting active rooms.
 - **Mid-Meeting History Backfill**: Hosts maintain a bounded ephemeral in-memory ring buffer (up to 100 public messages / 512 KiB budget) delivered atomically via backwards-compatible `WireFrame::JoinDecision.recent_messages`. Late-joining Guests and MCP Agents immediately receive prior public context (locally scanned by `LocalGuardrail`), and reconnecting Guests receive only unseen delta messages (`RoomEvent::HistoryBackfilled`). Private whispers and approval requests are never included, and memory is wiped immediately on `RoomHandle::close()`.
 - **Release CI Hardening**: Added `cargo test` gate (`--workspace --lib` + `agentmeeting-signaling`), cross-platform `RUSTFLAGS` path-prefix remapping, `x86_64-apple-darwin` and `aarch64-unknown-linux-gnu` release targets, and `SHA256SUMS.txt` checksum artifacts.
 - **Self-Hosting & Security Hardening**: Added persistent volume configuration to `server/deploy/docker-compose.yml`, global HTTP security response headers middleware on `agentmeeting-signaling`, and automatic `extend_room` seat ceiling synchronization on tier upgrades.
